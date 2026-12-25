@@ -4,10 +4,11 @@
 # with status 1 when one differs. tests/run.sh builds and runs it.
 
 from core.math import (abs, exp, sqrt);
-from mem import (alloc, f32At, setF32, u8At, setU8, copyBytes, zeroBytes);
+from mem import (alloc, f32ToBits, f32At, setF32, u8At, setU8, copyBytes, zeroBytes);
 from cpu import (AVX2);
 from kquants import (quantizeQ8K, dotQ4K, dotQ6K, quantizeQ8KPortable, dotQ4KPortable, dotQ6KPortable);
-from kernels import (Q4_0, Q8_0, Q4_K, Q6_K, Q8_K, rowBytes, expandRow, siluTimes, softmax, dotF32, dotF16, dotQ8, dotQ4, quantizeQ8, addScaledF16,
+from kernels import (F32, F16, kindName, vectorKind, blockSize, tileWidth, dotTile, dotRow, quantize,
+    Q4_0, Q8_0, Q4_K, Q6_K, Q8_K, rowBytes, expandRow, siluTimes, softmax, dotF32, dotF16, dotQ8, dotQ4, quantizeQ8, addScaledF16,
     dotF32Portable, dotF16Portable, dotQ8Portable, dotQ4Portable, quantizeQ8Portable, addScaledF16Portable);
 
 class Random {
@@ -92,6 +93,77 @@ safe func testK(edits r: Random, a: int, b: int): int {
     let ok = wrong == 0 and worst4 < 0.000001 and worst6 < 0.000001;
     println(i"K kernels: {$ wrong $} bytes differ, largest difference {$ worst4 $} (Q4_K) {$ worst6 $} (Q6_K) {$ if (ok) { "ok" } else { "WRONG" } $}");
     return if (ok) { 0 } else { 1 };
+}
+
+# The kernels for several vectors against the ones for one vector: the bits must be equal.
+safe func testTiles(edits r: Random, x: int): int {
+    let most = 2048;
+    let row = alloc(4 * most);
+    let packed = alloc(4 * rowBytes(F32, most) + 64);
+    let out = alloc(4 * 64);
+    var bad = 0;
+    for (kind in [F32, F16, Q8_0, Q4_0, Q4_K, Q6_K]) {
+        let width = tileWidth(kind);
+        let form = vectorKind(kind);
+        var wrong = 0;
+        var count = 0;
+        for (n in [32, 64, 96, 172, 256, 300, 576, 768, 1536, 2048]) {
+            if (n % blockSize(kind) != 0) {
+                continue;
+            }
+            for (turn in 0..20) {
+                if (kind == F32) {
+                    for (i in 0..n) {
+                        setF32(row, i, r.value());
+                    }
+                } else if (kind == F16) {
+                    for (i in 0..n) {
+                        setF16(row, i, r.value());
+                    }
+                } else {
+                    for (i in 0..rowBytes(kind, n)) {
+                        setU8(row, i, r.next(256));
+                    }
+                    # finite float16 scales; no -128, which ggml does not write
+                    for (b in 0..(n // blockSize(kind))) {
+                        let p = row + b * rowBytes(kind, blockSize(kind));
+                        setU8(p, if (kind == Q6_K) { 209 } else { 1 }, 0x2c + r.next(4));
+                        if (kind == Q4_K) {
+                            setU8(p, 3, 0x2c + r.next(4));
+                        }
+                        if (kind == Q8_0) {
+                            for (i in 2..34) {
+                                if (u8At(p, i) == 128) {
+                                    setU8(p, i, 129);
+                                }
+                            }
+                        }
+                    }
+                }
+                let stride = rowBytes(form, n);
+                for (k in 0..width) {
+                    for (i in 0..n) {
+                        setF32(x, i, r.value());
+                    }
+                    if (form == F32) {
+                        copyBytes(packed + k * stride, x, 4 * n);
+                    } else {
+                        quantize(form, packed + k * stride, x, n);
+                    }
+                }
+                dotTile(kind, row, packed, stride, n, out, 40);
+                for (k in 0..width) {
+                    count = count + 1;
+                    if (f32ToBits(f32At(out + 40 * k, 0)) != f32ToBits(dotRow(kind, row, packed + k * stride, n))) {
+                        wrong = wrong + 1;
+                    }
+                }
+            }
+        }
+        println(i"tile {$ kindName(kind) $}: {$ wrong $} of {$ count $} results differ from one vector at a time {$ if (wrong == 0) { "ok" } else { "WRONG" } $}");
+        bad = bad + (if (wrong > 0) { 1 } else { 0 });
+    }
+    return bad;
 }
 
 # siluTimes and softmax against exp of core.math.
@@ -192,6 +264,7 @@ safe func main(): int {
     }
     bad = bad + testK(edits: r, a, b);
     bad = bad + testExp(edits: r, a, b);
+    bad = bad + testTiles(edits: r, a);
     println(i"quantizeQ8: {$ wrong $} of {$ bytes $} bytes differ");
     if (wrong > bytes // 10000) {
         bad = bad + 1;

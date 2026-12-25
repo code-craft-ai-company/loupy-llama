@@ -6,7 +6,8 @@ usage: compare.py REFERENCE MODEL.gguf...
 REFERENCE is tests/reference.cpp, built against llama.cpp (tests/README.md). For each model and each text the tokens must be
 the same, and, when the text fits the context that the model was trained for, the logits after the text must agree: to 0.01 for F32 and F16 models, and for the quantized ones to a mean
 difference of 0.5, because rounding a vector to 8 bits turns differences in the last bit into larger ones (llama.cpp's
-own code paths for different processors differ from each other by as much).
+own code paths for different processors differ from each other by as much). The logits must also be the same bytes when the
+text is computed one token at a time on one thread.
 """
 import os
 import re
@@ -39,7 +40,7 @@ def main():
     reference, models = sys.argv[1], sys.argv[2:]
     bad = 0
     with tempfile.TemporaryDirectory() as tmp:
-        text, a, b = (os.path.join(tmp, n) for n in ("text", "a", "b"))
+        text, a, b, c = (os.path.join(tmp, n) for n in ("text", "a", "b", "c"))
         for model in models:
             info = run(OURS, "-m", model, "--info").decode()
             exact = "quantized" if "type Q" in info else "float"
@@ -59,6 +60,10 @@ def main():
                 texts += 1
                 run(reference, model, text, "logits", a, "2")
                 run(OURS, "-m", model, "-f", text, "-t", "2", "--logits", b)
+                run(OURS, "-m", model, "-f", text, "-t", "1", "-b", "1", "--logits", c)
+                if open(b, "rb").read() != open(c, "rb").read():
+                    print(f"{model}: the logits of {t[:30]!r} depend on the batch size or the threads")
+                    bad += 1
                 x, y = floats(a), floats(b)
                 d = [abs(p - q) for p, q in zip(x, y)]
                 worst, mean = max(worst, max(d)), max(mean, sum(d) / len(d))

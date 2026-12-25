@@ -7,7 +7,7 @@ from mem import (alloc, setF32, f32At);
 from gguf import (Gguf, GgufError, Tensor);
 from kernels import (rowBytes, vectorKind, expandRow, Q8_0, Q8_K, F32);
 from pool import (Pool);
-from jobs import (QUANTIZE, MATMUL, NORM, ROPE, STORE_KV, ATTENTION, SILU, ADD, MATMUL_ROWS);
+from jobs import (QUANTIZE, MATMUL, NORM, ROPE, STORE_KV, ATTENTION, SILU, ADD, MATMUL_ROWS, ATTENTION_TOKENS);
 
 pub class ContextFull : Exception {}
 
@@ -213,8 +213,8 @@ pub class Model {
             this.pool.run(ROPE, n, [this.ks, this.kvHeads, this.headSize, this.angles]);
             this.pool.run(STORE_KV, n, [l.keys, this.ks, this.kvHeads, this.headSize, first, this.context]);
             this.pool.run(STORE_KV, n, [l.values, this.vs, this.kvHeads, this.headSize, first, this.context]);
-            this.pool.run(ATTENTION, n * this.heads, [this.att, this.qs, l.keys, l.values, this.heads, this.kvHeads,
-                this.headSize, first, this.context, this.scores]);
+            this.pool.run(ATTENTION, (n + ATTENTION_TOKENS - 1) // ATTENTION_TOKENS * this.heads, [this.att, this.qs, l.keys, l.values, this.heads, this.kvHeads,
+                this.headSize, first, this.context, this.scores, n]);
             this.multiply(this.attOut, l.o, this.att, n);
             this.pool.run(ADD, n, [this.x, this.attOut, w]);
 

@@ -49,20 +49,22 @@ Compared with llama.cpp at commit 237d04487 (`tests/README.md` says how to repea
 - **Sampled text** differs from llama.cpp for the same seed, because the random number generator is another one.
 
 Speed in tokens per second, four threads on a 2.1 GHz Xeon virtual machine with four cores, a prompt of about 200 tokens
-and 32 tokens of output, one run each:
+and 32 tokens of output, the median of three runs (the machine is shared; runs differ by 10% and more):
 
 | Model | | loupy-llama | llama.cpp, AVX2 only | llama.cpp, all of the processor (AVX-512, AMX) |
 |---|---|---:|---:|---:|
-| SmolLM2 135M F16 | prompt | 456 | 801 | 1168 |
-| | output | 92 | 96 | 101 |
-| SmolLM2 135M Q8_0 | prompt | 376 | 849 | 2460 |
-| | output | 124 | 130 | 251 |
-| TinyLlama 1.1B Q4_0 | prompt | 48 | 123 | 334 |
-| | output | 26 | 31 | 56 |
-| TinyLlama 1.1B Q4_K_M | prompt | 60 | 177 | 330 |
-| | output | 26 | 31 | 32 |
+| SmolLM2 135M F16 | prompt | 662 | 740 | 983 |
+| | output | 77 | 81 | 86 |
+| SmolLM2 135M Q8_0 | prompt | 522 | 583 | 2256 |
+| | output | 93 | 100 | 205 |
+| TinyLlama 1.1B Q4_0 | prompt | 75 | 94 | 296 |
+| | output | 22 | 24 | 47 |
+| TinyLlama 1.1B Q4_K_M | prompt | 128 | 132 | 225 |
+| | output | 24 | 26 | 25 |
 
-llama.cpp is faster on prompts because it multiplies several rows and vectors at once; this program takes them one by one.
+A prompt is computed several tokens at a time: each weight row, and each row of the key/value cache, is unpacked once for
+three or four tokens (`src/tiles.lphc`). The results are the same bits as one token at a time, so they depend neither on the
+batch size nor on the number of threads.
 
 ## Limits to know
 
@@ -78,7 +80,7 @@ llama.cpp is faster on prompts because it multiplies several rows and vectors at
 | `src/main.lphc` | the command line | `tools/completion` |
 | `src/model.lphc` | the layers and the key/value cache | `src/models/llama.cpp`, `src/llama-kv-cache.cpp` |
 | `src/jobs.lphc`, `src/pool.lphc` | tensor operations and the threads that share them | `ggml/src/ggml-cpu` |
-| `src/kernels.lphc`, `src/kquants.lphc` | inner loops | `ggml/src/ggml-cpu`, `ggml/src/ggml-quants.c` |
+| `src/kernels.lphc`, `src/kquants.lphc`, `src/tiles.lphc` | inner loops; `tiles` is written by `tools/gen_tiles.py` | `ggml/src/ggml-cpu`, `ggml/src/ggml-quants.c` |
 | `src/gguf.lphc` | the file reader; checks every size against the file | `ggml/src/gguf.cpp` |
 | `src/vocab.lphc`, `src/unicode.lphc` | the tokenizers | `src/llama-vocab.cpp`, `src/unicode.cpp` |
 | `src/sampler.lphc`, `src/chat.lphc` | sampling and chat formats | `src/llama-sampler.cpp`, `src/llama-chat.cpp` |

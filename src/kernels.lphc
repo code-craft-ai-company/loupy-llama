@@ -12,6 +12,7 @@
 
 from core.math import (round, exp, sqrt);
 from cpu import (AVX2);
+from tiles import (tileQ8, tileQ4, tileQ4K, tileQ6K, tileF32, tileF16);
 from mem import (alloc, bitsToF32, f32ToBits, f32At, setF32, u8At);
 from kquants import (Q4K_BYTES, Q6K_BYTES, Q8K_BYTES, SUPER, dotQ4K, dotQ6K, expandQ4K, expandQ6K, quantizeQ8K);
 
@@ -759,6 +760,44 @@ pub func dotRow(kind: int, row: int, x: int, n: int): float32 {
     return dotF32(row, x, n);
 }
 
+## How many vectors dotTile takes at once for rows of type `kind`.
+pub func tileWidth(kind: int): int {
+    if (not AVX2) {
+        return 1;
+    }
+    return if (kind == F32 or kind == F16) { 3 } else { 4 };
+}
+
+## A weight row times the tileWidth(kind) vectors at x, x + stride and so on; result k goes to dst + k * step. The results
+## are the bits that dotRow gives for each vector.
+pub func dotTile(kind: int, row: int, x: int, stride: int, n: int, dst: int, step: int): void {
+    if (not AVX2) {
+        setF32(dst, 0, dotRow(kind, row, x, n));
+    } else if (kind == Q4_0) {
+        tileQ4(row, x, stride, n // BLOCK, dst, step);
+    } else if (kind == Q8_0) {
+        tileQ8(row, x, stride, n // BLOCK, dst, step);
+    } else if (kind == Q4_K) {
+        tileQ4K(row, x, stride, n // SUPER, dst, step);
+    } else if (kind == Q6_K) {
+        tileQ6K(row, x, stride, n // SUPER, dst, step);
+    } else {
+        let m = n - (n % 8);
+        if (kind == F16) {
+            tileF16(row, x, stride, m, dst, step);
+        } else {
+            tileF32(row, x, stride, m, dst, step);
+        }
+        if (m < n) {
+            for (k in 0..3) {
+                let v = x + k * stride + 4 * m;
+                let rest = if (kind == F16) { dotF16Portable(row + 2 * m, v, n - m) } else { dotF32Portable(row + 4 * m, v, n - m) };
+                setF32(dst + k * step, 0, f32At(dst + k * step, 0) + rest);
+            }
+        }
+    }
+}
+
 ## A weight row as float32 values.
 @unsafe("src holds a row of n values, dst has room for n float32 values")
 pub func expandRow(kind: int, dst: int, src: int, n: int): void {
@@ -822,6 +861,14 @@ pub func rmsNorm(dst: int, x: int, weight: int, n: int, eps: float32): void {
 }
 
 ## y = silu(y) * x.
+@unsafe("x holds n float32 values")
+pub func scaleBy(x: int, a: float32, n: int): void {
+    @unsafe("overlay") var v: buffer[float32, 4294967295] = x;
+    for (i in 0..n) {
+        v[i] = v[i] * a;
+    }
+}
+
 ## y[i] = silu(y[i]) * x[i], where silu(v) = v / (1 + exp(-v)).
 pub func siluTimes(y: int, x: int, n: int): void {
     let m = if (AVX2) { n - (n % 8) } else { 0 };
