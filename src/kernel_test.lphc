@@ -7,7 +7,7 @@ from core.math import (abs, exp, sqrt);
 from mem import (alloc, f32ToBits, f32At, setF32, u8At, setU8, copyBytes, zeroBytes);
 from cpu import (AVX2);
 from kquants import (quantizeQ8K, dotQ4K, dotQ6K, quantizeQ8KPortable, dotQ4KPortable, dotQ6KPortable);
-from kernels import (F32, F16, kindName, vectorKind, blockSize, tileWidth, dotTile, dotRow, quantize,
+from kernels import (F32, F16, Q5_0, dotQ5, dotQ5Portable, kindName, vectorKind, blockSize, tileWidth, dotTile, dotRow, quantize,
     Q4_0, Q8_0, Q4_K, Q6_K, Q8_K, rowBytes, expandRow, siluTimes, softmax, dotF32, dotF16, dotQ8, dotQ4, quantizeQ8, addScaledF16,
     dotF32Portable, dotF16Portable, dotQ8Portable, dotQ4Portable, quantizeQ8Portable, addScaledF16Portable);
 
@@ -100,9 +100,9 @@ safe func testTiles(edits r: Random, x: int): int {
     let most = 2048;
     let row = alloc(4 * most);
     let packed = alloc(4 * rowBytes(F32, most) + 64);
-    let out = alloc(4 * 64);
+    let out = alloc(256 + 4 * most);
     var bad = 0;
-    for (kind in [F32, F16, Q8_0, Q4_0, Q4_K, Q6_K]) {
+    for (kind in [F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q6_K]) {
         let width = tileWidth(kind);
         let form = vectorKind(kind);
         var wrong = 0;
@@ -149,6 +149,14 @@ safe func testTiles(edits r: Random, x: int): int {
                         copyBytes(packed + k * stride, x, 4 * n);
                     } else {
                         quantize(form, packed + k * stride, x, n);
+                    }
+                }
+                if (kind == Q5_0) {
+                    let d = abs(dotQ5(row, packed, n) as float - dotQ5Portable(row, packed, n) as float);
+                    expandRow(Q5_0, out + 256, row, n);
+                    if (d > 0.000001 * norm(x, n) * norm(out + 256, n)) {
+                        println(i"dotQ5: {$ dotQ5(row, packed, n) $}, portable {$ dotQ5Portable(row, packed, n) $}");
+                        wrong = wrong + 1;
                     }
                 }
                 dotTile(kind, row, packed, stride, n, out, 40);

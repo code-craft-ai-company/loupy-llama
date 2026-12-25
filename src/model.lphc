@@ -1,13 +1,13 @@
 @mode(host.native)
 
-# model - the Llama architecture (src/models/llama.cpp): loads the tensors, keeps the key/value cache, runs the layers.
+# model - the Llama and Qwen 2 architectures (src/models/llama.cpp, src/models/qwen2.cpp): loads the tensors, keeps the key/value cache, runs the layers.
 
 from core.math import (cos, sin, pow);
 from mem import (alloc, setF32, f32At);
 from gguf import (Gguf, GgufError, Tensor);
 from kernels import (rowBytes, vectorKind, expandRow, Q8_0, Q8_K, F32);
 from pool import (Pool);
-from jobs import (QUANTIZE, MATMUL, NORM, ROPE, STORE_KV, ATTENTION, SILU, ADD, MATMUL_ROWS, ATTENTION_TOKENS);
+from jobs import (QUANTIZE, MATMUL, NORM, ROPE, STORE_KV, ATTENTION, SILU, ADD, ADD_ONE, MATMUL_ROWS, ATTENTION_TOKENS);
 
 pub class ContextFull : Exception {}
 
@@ -17,6 +17,10 @@ struct Layer {
     pub var k: Tensor;
     pub var v: Tensor;
     pub var o: Tensor;
+    # The addresses of what is added to q, k and v, 0 for nothing.
+    pub var qBias: int;
+    pub var kBias: int;
+    pub var vBias: int;
     pub var ffnNorm: Tensor;
     pub var gate: Tensor;
     pub var up: Tensor;
@@ -48,6 +52,8 @@ pub class Model {
     # The rotation of each pair of a head for position 1, in radians.
     let freqs: list[float];
     let eps: int;
+    # Whether the rotated pairs of a head are (i, i + half) and not neighbours.
+    let halves: bool;
     # Work memory for one batch.
     let x: int;
     let normed: int;
@@ -65,29 +71,30 @@ pub class Model {
 
     new(g: Gguf, pool: Pool, context: int, batch: int) {
         let arch = g.string("general.architecture", "");
-        if (arch != "llama") {
-            throw GgufError(i"the architecture '{$ arch $}' is not supported; this program runs 'llama' models");
+        if (arch != "llama" and arch != "qwen2") {
+            throw GgufError(i"the architecture '{$ arch $}' is not supported; this program runs 'llama' and 'qwen2' models");
         }
-        if (g.int("llama.expert_count", 0) > 0) {
+        if (g.int(arch + ".expert_count", 0) > 0) {
             throw GgufError("mixture-of-experts models are not supported");
         }
         this.pool = pool;
-        this.width = g.needInt("llama.embedding_length");
-        this.layerCount = g.needInt("llama.block_count");
-        this.heads = g.needInt("llama.attention.head_count");
-        this.kvHeads = g.int("llama.attention.head_count_kv", this.heads);
-        this.ffn = g.needInt("llama.feed_forward_length");
-        this.trainedContext = g.int("llama.context_length", 2048);
+        this.halves = arch == "qwen2";
+        this.width = g.needInt(arch + ".embedding_length");
+        this.layerCount = g.needInt(arch + ".block_count");
+        this.heads = g.needInt(arch + ".attention.head_count");
+        this.kvHeads = g.int(arch + ".attention.head_count_kv", this.heads);
+        this.ffn = g.needInt(arch + ".feed_forward_length");
+        this.trainedContext = g.int(arch + ".context_length", 2048);
         check(this.width, 1 << 20, "embedding_length");
         check(this.layerCount, 1 << 12, "block_count");
         check(this.heads, this.width, "head_count");
         check(this.kvHeads, this.heads, "head_count_kv");
         check(this.ffn, 1 << 24, "feed_forward_length");
         check(this.trainedContext, 1 << 30, "context_length");
-        this.headSize = g.int("llama.attention.key_length", this.width // this.heads);
+        this.headSize = g.int(arch + ".attention.key_length", this.width // this.heads);
         check(this.headSize, 1 << 16, "key_length");
         if (this.heads % this.kvHeads != 0 or this.headSize % 2 != 0
-                or g.int("llama.attention.value_length", this.headSize) != this.headSize) {
+                or g.int(arch + ".attention.value_length", this.headSize) != this.headSize) {
             throw GgufError("the sizes of the attention heads do not fit together");
         }
         this.context = if (context > 0) { context } else if (this.trainedContext < 4096) { this.trainedContext } else { 4096 };
@@ -106,12 +113,15 @@ pub class Model {
         this.outputNorm = floats(g.tensor("output_norm.weight", w, 1));
         let head: string = if (g.hasTensor("output.weight")) { "output.weight" } else { "token_embd.weight" };
         this.output = g.tensor(head, w, this.vocabSize);
+        if (g.hasTensor("output.bias")) {
+            throw GgufError("tensor output.bias: bias tensors are not supported there");
+        }
         let kvWidth = this.kvHeads * this.headSize;
         let qWidth = this.heads * this.headSize;
         var layers: list[Layer] = [];
         for (i in 0..this.layerCount) {
             let p = i"blk.{$ i $}.";
-            for (name in ["attn_q.bias", "attn_output.bias", "ffn_gate.bias", "ffn_down.bias"]) {
+            for (name in ["attn_output.bias", "ffn_gate.bias", "ffn_up.bias", "ffn_down.bias"]) {
                 if (g.hasTensor(p + name)) {
                     throw GgufError(i"tensor {$ p + name $}: bias tensors are not supported");
                 }
@@ -122,6 +132,9 @@ pub class Model {
                 k = g.tensor(p + "attn_k.weight", w, kvWidth),
                 v = g.tensor(p + "attn_v.weight", w, kvWidth),
                 o = g.tensor(p + "attn_output.weight", qWidth, w),
+                qBias = bias(g, p + "attn_q.bias", qWidth),
+                kBias = bias(g, p + "attn_k.bias", kvWidth),
+                vBias = bias(g, p + "attn_v.bias", kvWidth),
                 ffnNorm = floats(g.tensor(p + "ffn_norm.weight", w, 1)),
                 gate = g.tensor(p + "ffn_gate.weight", w, this.ffn),
                 up = g.tensor(p + "ffn_up.weight", w, this.ffn),
@@ -130,9 +143,9 @@ pub class Model {
                 values = alloc(2 * kvWidth * this.context)));
         }
         this.layers = layers;
-        this.freqs = frequencies(g, this.headSize);
+        this.freqs = frequencies(g, arch, this.headSize);
         this.eps = alloc(4);
-        setF32(this.eps, 0, g.float("llama.attention.layer_norm_rms_epsilon", 0.00001) as float32);
+        setF32(this.eps, 0, g.float(arch + ".attention.layer_norm_rms_epsilon", 0.00001) as float32);
 
         let n = this.batch;
         let widest = maxOf(maxOf(w, qWidth), this.ffn);
@@ -167,6 +180,12 @@ pub class Model {
             this.pool.run(MATMUL, parts, [dst, t.data, t.kind, stride, t.cols, t.rows, this.packed, xStride, tokens]);
         } else {
             this.pool.run(MATMUL, parts, [dst, t.data, t.kind, stride, t.cols, t.rows, x, 4 * t.cols, tokens]);
+        }
+    }
+
+    func addBias(x: int, b: int, width: int, tokens: int): void {
+        if (b != 0) {
+            this.pool.run(ADD_ONE, tokens, [x, b, width]);
         }
     }
 
@@ -209,8 +228,12 @@ pub class Model {
             this.multiply(this.qs, l.q, this.normed, n);
             this.multiply(this.ks, l.k, this.normed, n);
             this.multiply(this.vs, l.v, this.normed, n);
-            this.pool.run(ROPE, n, [this.qs, this.heads, this.headSize, this.angles]);
-            this.pool.run(ROPE, n, [this.ks, this.kvHeads, this.headSize, this.angles]);
+            this.addBias(this.qs, l.qBias, this.heads * this.headSize, n);
+            this.addBias(this.ks, l.kBias, this.kvHeads * this.headSize, n);
+            this.addBias(this.vs, l.vBias, this.kvHeads * this.headSize, n);
+            let halves = if (this.halves) { 1 } else { 0 };
+            this.pool.run(ROPE, n, [this.qs, this.heads, this.headSize, this.angles, halves]);
+            this.pool.run(ROPE, n, [this.ks, this.kvHeads, this.headSize, this.angles, halves]);
             this.pool.run(STORE_KV, n, [l.keys, this.ks, this.kvHeads, this.headSize, first, this.context]);
             this.pool.run(STORE_KV, n, [l.values, this.vs, this.kvHeads, this.headSize, first, this.context]);
             this.pool.run(ATTENTION, (n + ATTENTION_TOKENS - 1) // ATTENTION_TOKENS * this.heads, [this.att, this.qs, l.keys, l.values, this.heads, this.kvHeads,
@@ -254,7 +277,7 @@ func maxOf(a: int, b: int): int {
 
 func check(v: int, limit: int, name: string): void {
     if (v < 1 or v > limit) {
-        throw GgufError(i"llama.{$ name $} is {$ v $}, which is out of range");
+        throw GgufError(i"{$ name $} is {$ v $}, which is out of range");
     }
 }
 
@@ -265,16 +288,21 @@ func floats(t: Tensor): Tensor {
     return Tensor(name = t.name, kind = F32, cols = t.cols, rows = 1, data = p);
 }
 
-func frequencies(g: Gguf, headSize: int): list[float] {
-    let dims = g.int("llama.rope.dimension_count", headSize);
+# The address of a bias as float32 values, 0 when the model has none.
+func bias(g: Gguf, name: string, n: int): int {
+    return if (g.hasTensor(name)) { floats(g.tensor(name, n, 1)).data } else { 0 };
+}
+
+func frequencies(g: Gguf, arch: string, headSize: int): list[float] {
+    let dims = g.int(arch + ".rope.dimension_count", headSize);
     if (dims != headSize) {
         throw GgufError(i"rotating {$ dims $} of {$ headSize $} values of a head is not supported");
     }
-    let base = g.float("llama.rope.freq_base", 10000.0);
-    let kind = g.string("llama.rope.scaling.type", "none");
+    let base = g.float(arch + ".rope.freq_base", 10000.0);
+    let kind = g.string(arch + ".rope.scaling.type", "none");
     var scale = 1.0;
     if (kind == "linear") {
-        let factor = g.float("llama.rope.scaling.factor", 1.0);
+        let factor = g.float(arch + ".rope.scaling.factor", 1.0);
         scale = if (factor > 0.0) { 1.0 / factor } else { 1.0 };
     } else if (kind != "none") {
         throw GgufError(i"the rope scaling '{$ kind $}' is not supported");

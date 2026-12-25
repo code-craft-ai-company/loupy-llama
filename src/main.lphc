@@ -16,7 +16,7 @@ from chat import (Part, detect, turn, UNKNOWN);
 let USAGE: list[string] = [
     "usage: loupy-llama -m MODEL.gguf [options]",
     "",
-    "  -m, --model FILE        the model (GGUF, architecture 'llama', types F32, F16, Q8_0, Q4_0, Q4_K, Q6_K)",
+    "  -m, --model FILE        the model (GGUF, architecture 'llama' or 'qwen2')",
     "  -p, --prompt TEXT       the text to continue",
     "  -f, --file FILE         read the prompt from a file",
     "  -n, --predict N         tokens to generate, -1 for no limit (default 128)",

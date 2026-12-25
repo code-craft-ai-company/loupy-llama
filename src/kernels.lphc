@@ -8,17 +8,19 @@
 #
 # Q4_K and Q6_K are in kquants. Block layouts (ggml-common.h), 32 values each:
 #   Q8_0  float16 scale, 32 x int8                      34 bytes
+#   Q5_0  float16 scale, 32 fifth bits, 16 bytes as in Q4_0; a value is the five bits minus 16                 22 bytes
 #   Q4_0  float16 scale, 16 bytes; byte j holds value j in its low half and value j + 16 in its high half   18 bytes
 
 from core.math import (round, exp, sqrt);
 from cpu import (AVX2);
-from tiles import (tileQ8, tileQ4, tileQ4K, tileQ6K, tileF32, tileF16);
-from mem import (alloc, bitsToF32, f32ToBits, f32At, setF32, u8At);
+from tiles import (tileQ8, tileQ4, tileQ5, oneQ5, tileQ4K, tileQ6K, tileF32, tileF16);
+from mem import (alloc, bitsToF32, f32ToBits, f32At, setF32, u8At, setU8);
 from kquants import (Q4K_BYTES, Q6K_BYTES, Q8K_BYTES, SUPER, dotQ4K, dotQ6K, expandQ4K, expandQ6K, quantizeQ8K);
 
 pub const F32: int = 0;
 pub const F16: int = 1;
 pub const Q4_0: int = 2;
+pub const Q5_0: int = 6;
 pub const Q8_0: int = 8;
 pub const Q4_K: int = 12;
 pub const Q6_K: int = 14;
@@ -28,6 +30,7 @@ pub const Q8_K: int = 15;
 pub const BLOCK: int = 32;
 pub const Q8_BYTES: int = 34;
 pub const Q4_BYTES: int = 18;
+pub const Q5_BYTES: int = 22;
 
 ## The name of a tensor type, "" for one that this program cannot use.
 pub func kindName(kind: int): string {
@@ -35,6 +38,7 @@ pub func kindName(kind: int): string {
         0 => "F32",
         1 => "F16",
         2 => "Q4_0",
+        6 => "Q5_0",
         8 => "Q8_0",
         12 => "Q4_K",
         14 => "Q6_K",
@@ -48,6 +52,7 @@ pub func rowBytes(kind: int, n: int): int {
         0 => n * 4,
         1 => n * 2,
         2 => (n // BLOCK) * Q4_BYTES,
+        6 => (n // BLOCK) * Q5_BYTES,
         8 => (n // BLOCK) * Q8_BYTES,
         12 => (n // SUPER) * Q4K_BYTES,
         14 => (n // SUPER) * Q6K_BYTES,
@@ -60,6 +65,7 @@ pub func rowBytes(kind: int, n: int): int {
 pub func vectorKind(kind: int): int {
     return match kind {
         2 => Q8_0,
+        6 => Q8_0,
         8 => Q8_0,
         12 => Q8_K,
         14 => Q8_K,
@@ -71,6 +77,7 @@ pub func vectorKind(kind: int): int {
 pub func blockSize(kind: int): int {
     return match kind {
         2 => BLOCK,
+        6 => BLOCK,
         8 => BLOCK,
         12 => SUPER,
         14 => SUPER,
@@ -154,6 +161,29 @@ pub func dotQ4Portable(a: int, b: int, n: int): float32 {
         }
         let scale = (xh[k * 9] as float32) * (yh[k * 17] as float32);
         sum = sum + ((s as int) as float32) * scale;
+    }
+    return sum;
+}
+
+# Value j of a Q5_0 block, -16 to 15.
+func q5At(block: int, j: int): int {
+    let v = u8At(block, 6 + j % 16);
+    let low = if (j < 16) { v & 15 } else { v >> 4 };
+    return (low | (((u8At(block, 2 + j // 8) >> (j % 8)) & 1) << 4)) - 16;
+}
+
+@unsafe("a holds n / 32 blocks of Q5_0, b as many of Q8_0")
+pub func dotQ5Portable(a: int, b: int, n: int): float32 {
+    @unsafe("overlay") let x: buffer[float16, 4294967295] = a;
+    @unsafe("overlay") let h: buffer[float16, 4294967295] = b;
+    @unsafe("overlay") let y: buffer[int8, 4294967295] = b;
+    var sum = 0.0f32;
+    for (k in 0..(n // BLOCK)) {
+        var s = 0;
+        for (j in 0..BLOCK) {
+            s = s + q5At(a + k * Q5_BYTES, j) * (y[k * Q8_BYTES + 2 + j] as int);
+        }
+        sum = sum + (s as float32) * ((x[k * 11] as float32) * (h[k * 17] as float32));
     }
     return sum;
 }
@@ -710,6 +740,26 @@ pub func dotQ4(a: int, b: int, n: int): float32 {
     return if (AVX2) { dotQ4Avx2(a, b, n // BLOCK) } else { dotQ4Portable(a, b, n) };
 }
 
+# What the Q5_0 kernels look up: which byte holds the fifth bit of each value, the other bits of that byte, and 0xf0.
+func q5Table(): int {
+    let p = alloc(96);
+    for (j in 0..32) {
+        setU8(p, j, j // 8);
+        setU8(p, 32 + j, 255 - (1 << (j % 8)));
+        setU8(p, 64 + j, 0xf0);
+    }
+    return p;
+}
+
+let Q5_TABLE: int = q5Table();
+
+pub func dotQ5(a: int, b: int, n: int): float32 {
+    if (AVX2) {
+        return bitsToF32(oneQ5(a, b, n // BLOCK, Q5_TABLE));
+    }
+    return dotQ5Portable(a, b, n);
+}
+
 pub func quantizeQ8(dst: int, src: int, n: int): void {
     if (AVX2) {
         quantizeQ8Avx2(dst, src, n // BLOCK);
@@ -748,6 +798,9 @@ pub func dotRow(kind: int, row: int, x: int, n: int): float32 {
     if (kind == Q8_0) {
         return dotQ8(row, x, n);
     }
+    if (kind == Q5_0) {
+        return dotQ5(row, x, n);
+    }
     if (kind == Q4_K) {
         return dotQ4K(row, x, n);
     }
@@ -775,6 +828,8 @@ pub func dotTile(kind: int, row: int, x: int, stride: int, n: int, dst: int, ste
         setF32(dst, 0, dotRow(kind, row, x, n));
     } else if (kind == Q4_0) {
         tileQ4(row, x, stride, n // BLOCK, dst, step);
+    } else if (kind == Q5_0) {
+        tileQ5(row, x, stride, n // BLOCK, dst, step, Q5_TABLE);
     } else if (kind == Q8_0) {
         tileQ8(row, x, stride, n // BLOCK, dst, step);
     } else if (kind == Q4_K) {
@@ -818,6 +873,13 @@ pub func expandRow(kind: int, dst: int, src: int, n: int): void {
             let s = h[k * 17] as float32;
             for (j in 0..BLOCK) {
                 d[k * BLOCK + j] = (q[k * Q8_BYTES + 2 + j] as float32) * s;
+            }
+        }
+    } else if (kind == Q5_0) {
+        for (k in 0..(n // BLOCK)) {
+            let s = h[k * 11] as float32;
+            for (j in 0..BLOCK) {
+                d[k * BLOCK + j] = (q5At(src + k * Q5_BYTES, j) as float32) * s;
             }
         }
     } else if (kind == Q4_K) {

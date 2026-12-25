@@ -15,6 +15,7 @@ pub const STORE_KV: int = 5;
 pub const ATTENTION: int = 6;
 pub const SILU: int = 7;
 pub const ADD: int = 8;
+pub const ADD_ONE: int = 9;
 
 ## Rows of a weight matrix in one part of a MATMUL.
 pub const MATMUL_ROWS: int = 16;
@@ -43,6 +44,10 @@ pub func runPart(job: int, part: int, a: int): void {
         # y, x, n
         let n = i64At(a, 2);
         siluTimes(i64At(a, 0) + part * 4 * n, i64At(a, 1) + part * 4 * n, n);
+    } else if (job == ADD_ONE) {
+        # y, x, n: the same x for every row of y
+        let n = i64At(a, 2);
+        addTo(i64At(a, 0) + part * 4 * n, i64At(a, 1), n);
     } else if (job == ADD) {
         # y, x, n
         let n = i64At(a, 2);
@@ -83,22 +88,26 @@ func matmul(part: int, a: int): void {
     }
 }
 
-# x, heads, head size, table: turns the pairs (2i, 2i+1) of each head of token `part` by the angles in the table.
+# x, heads, head size, table, halves: turns the pairs of each head of token `part` by the angles in the table. A pair is
+# the values (2i, 2i + 1), or with `halves` the values (i, i + head size / 2).
 @unsafe("the arguments name the values of one token and the angles of its position")
 func rope(part: int, a: int): void {
     let heads = i64At(a, 1);
     let size = i64At(a, 2);
     let table = i64At(a, 3) + part * 4 * size;
+    let halves = i64At(a, 4) != 0;
+    let step = if (halves) { 1 } else { 2 };
+    let other = if (halves) { size // 2 } else { 1 };
     @unsafe("overlay") let w: buffer[float32, 4294967295] = table;
     for (h in 0..heads) {
         @unsafe("overlay") var v: buffer[float32, 4294967295] = i64At(a, 0) + 4 * size * (part * heads + h);
         for (i in 0..(size // 2)) {
             let c = w[2 * i];
             let s = w[2 * i + 1];
-            let p = v[2 * i];
-            let q = v[2 * i + 1];
-            v[2 * i] = p * c - q * s;
-            v[2 * i + 1] = p * s + q * c;
+            let p = v[step * i];
+            let q = v[step * i + other];
+            v[step * i] = p * c - q * s;
+            v[step * i + other] = p * s + q * c;
         }
     }
 }

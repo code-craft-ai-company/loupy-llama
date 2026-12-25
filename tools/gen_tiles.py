@@ -38,34 +38,47 @@ def sum4(regs):
     return out + [f"vhaddps xmm{a}, xmm{a}, xmm{b}", f"vhaddps xmm{c}, xmm{c}, xmm{d}", f"vhaddps xmm0, xmm{a}, xmm{c}"]
 
 
-def block32(kind, at, xat, acc):
+BLOCK_BYTES = {"Q8": 34, "Q4": 18, "Q5": 22}
+
+
+def block32(kind, at, xat, acc, vectors=4):
     """One block of 32 values: accumulators acc to acc + 3."""
     if kind == "Q8":
         out = [f"vmovdqu ymm9, ymmword ptr [rdi + {at + 2}]"]
+    elif kind == "Q5":
+        # The low four bits, and 0xf0 above them where the fifth bit is 0: that is the value minus 16.
+        out = [f"vmovdqu xmm9, xmmword ptr [rdi + {at + 6}]", "vpsrlw xmm10, xmm9, 4", "vinserti128 ymm9, ymm9, xmm10, 1",
+               "vpand ymm9, ymm9, ymm14", f"vpbroadcastd ymm10, dword ptr [rdi + {at + 2}]",
+               "vpshufb ymm10, ymm10, ymmword ptr [r11]", "vpor ymm10, ymm10, ymmword ptr [r11 + 32]",
+               "vpcmpeqb ymm10, ymm10, ymm15", "vpandn ymm10, ymm10, ymmword ptr [r11 + 64]", "vpor ymm9, ymm9, ymm10"]
     else:
         out = [f"vmovdqu xmm9, xmmword ptr [rdi + {at + 2}]", "vpsrlw xmm10, xmm9, 4", "vinserti128 ymm9, ymm9, xmm10, 1",
                "vpand ymm9, ymm9, ymm14", "vpsubb ymm9, ymm9, ymm15"]
     out += ["vpsignb ymm8, ymm9, ymm9",
             f"movzx eax, word ptr [rdi + {at}]", "vmovd xmm13, eax", "vcvtph2ps xmm13, xmm13", "vbroadcastss xmm13, xmm13",
             f"movzx eax, word ptr {x(0, xat)}", "vmovd xmm11, eax"]
-    out += [f"vpinsrw xmm11, xmm11, word ptr {x(k, xat)}, {k}" for k in (1, 2, 3)]
+    out += [f"vpinsrw xmm11, xmm11, word ptr {x(k, xat)}, {k}" for k in range(1, vectors)]
     out += ["vcvtph2ps xmm11, xmm11", "vmulps xmm11, xmm11, xmm13", "vinsertf128 ymm11, ymm11, xmm11, 1"]
-    for k in range(4):
+    for k in range(vectors):
         out += [f"vmovdqu ymm10, ymmword ptr {x(k, xat + 2)}", "vpsignb ymm10, ymm10, ymm9", "vpmaddubsw ymm10, ymm8, ymm10",
                 "vpmaddwd ymm10, ymm10, ymm12", "vcvtdq2ps ymm10, ymm10", f"vpermilps ymm13, ymm11, {k * 0x55:#x}",
                 f"vfmadd231ps ymm{acc + k}, ymm13, ymm10"]
     return out
 
 
-def tile32(kind):
-    width = 34 if kind == "Q8" else 18
+def tile32(kind, vectors=4):
+    width = BLOCK_BYTES[kind]
     out = [f"vxorps ymm{r}, ymm{r}, ymm{r}" for r in range(8)] + const(12, 0x00010001)
     if kind == "Q4":
         out += const(14, 0x0F0F0F0F) + const(15, 0x08080808)
-    out += ["lea r9, [rdx + 2*rdx]", "2: cmp rcx, 2", "jl 3f"] + block32(kind, 0, 0, 0) + block32(kind, width, 34, 4)
+    if kind == "Q5":
+        out += const(14, 0x0F0F0F0F) + ["vpcmpeqd ymm15, ymm15, ymm15"]
+    out += ["lea r9, [rdx + 2*rdx]", "2: cmp rcx, 2", "jl 3f"] + block32(kind, 0, 0, 0, vectors) + block32(kind, width, 34, 4, vectors)
     out += [f"add rdi, {2 * width}", "add rsi, 68", "sub rcx, 2", "jmp 2b", "3: test rcx, rcx", "jz 4f"]
-    out += block32(kind, 0, 0, 0) + ["4: vaddps ymm0, ymm0, ymm4"]
+    out += block32(kind, 0, 0, 0, vectors) + ["4: vaddps ymm0, ymm0, ymm4"]
     out += [f"vaddps ymm{k}, ymm{k}, ymm{k + 4}" for k in (1, 2, 3)]
+    if vectors == 1:
+        return out + sum4([0, 1, 2, 3]) + ["vmovd eax, xmm0", "vzeroupper"]
     return out + sum4([0, 1, 2, 3]) + store(4, 0)
 
 
@@ -168,17 +181,17 @@ def tile_q6k():
     return out + store(4, 13)
 
 
-def function(name, what, unit, code):
-    clobbers = ", ".join(f'"{r}"' for r in ["rax", "rcx", "rdi", "rsi", "r9", "r11"] + [f"ymm{i}" for i in range(16)])
+def function(name, what, unit, code, table=False):
+    clobbers = ", ".join(f'"{r}"' for r in ["rax", "rcx", "rdi", "rsi", "r9"] + ([] if table else ["r11"]) + [f"ymm{i}" for i in range(16)])
     body = "\n".join(f'            "{line}"' for line in code)
     return f'''
 ## {what}
 @unsafe("asm: a row of {unit}, the vectors at x, x + stride and so on, and room for their results")
-pub func {name}(row: int, x: int, stride: int, count: int, dst: int, step: int): void {{
+pub func {name}(row: int, x: int, stride: int, count: int, dst: int, step: int{", table: int" if table else ""}): void {{
     if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {{
         asm {{
 {body}
-            in: "rdi" = row, "rsi" = x, "rdx" = stride, "rcx" = count, "r8" = dst, "r10" = step
+            in: "rdi" = row, "rsi" = x, "rdx" = stride, "rcx" = count, "r8" = dst, "r10" = step{', "r11" = table' if table else ""}
             clobbers: [{clobbers}, "memory", "cc"]
         }}
     }}
@@ -193,6 +206,23 @@ print('''@mode(host.native)
 # as the kernels for one vector.''')
 print(function("tileQ8", "Four vectors in Q8_0 with a row of Q8_0.", "count blocks of Q8_0, count above 0", tile32("Q8")))
 print(function("tileQ4", "Four vectors in Q8_0 with a row of Q4_0.", "count blocks of Q4_0, count above 0", tile32("Q4")))
+print(function("tileQ5", "Four vectors in Q8_0 with a row of Q5_0; table is Q5_TABLE of kernels.",
+               "count blocks of Q5_0, count above 0", tile32("Q5"), True))
+print('''
+## One vector in Q8_0 with a row of Q5_0; the result is the bits of a float32.
+@unsafe("asm: a row of count blocks of Q5_0, count above 0, and a vector")
+pub func oneQ5(row: int, x: int, count: int, table: int): int {
+    var r: int = 0;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+''' + "\n".join(f'            "{line}"' for line in tile32("Q5", 1) if not line.startswith("lea r9")) + '''
+            out: r = "rax"
+            in: "rdi" = row, "rsi" = x, "rcx" = count, "r11" = table
+            clobbers: ["rcx", "rdi", "rsi", ''' + ", ".join(f'"ymm{i}"' for i in range(16)) + ''', "memory", "cc"]
+        }
+    }
+    return r;
+}''')
 print(function("tileQ4K", "Four vectors in Q8_K with a row of Q4_K.", "count blocks of Q4_K, count above 0", tile_q4k()))
 print(function("tileQ6K", "Four vectors in Q8_K with a row of Q6_K.", "count blocks of Q6_K, count above 0", tile_q6k()))
 print(function("tileF32", "Three float32 vectors with a row of float32.", "count float32 values, a multiple of 8", tile_float(False)))

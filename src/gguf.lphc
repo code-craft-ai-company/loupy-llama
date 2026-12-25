@@ -318,7 +318,7 @@ pub class Gguf {
                     throw GgufError(i"tensor {$ name $} is {$ t.cols $} x {$ t.rows $}, not {$ cols $} x {$ rows $}");
                 }
                 if (kindName(t.kind) == "") {
-                    throw GgufError(i"tensor {$ name $} has the type {$ t.kind $}; this program reads F32, F16, Q8_0, Q4_0, Q4_K and Q6_K");
+                    throw GgufError(i"tensor {$ name $} has the type {$ t.kind $}; this program reads F32, F16, Q8_0, Q4_0, Q5_0, Q4_K and Q6_K");
                 }
                 return t;
             },
