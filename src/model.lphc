@@ -1,0 +1,291 @@
+@mode(host.native)
+
+# model - the Llama architecture (src/models/llama.cpp): loads the tensors, keeps the key/value cache, runs the layers.
+
+from core.math import (cos, sin, pow);
+from mem import (alloc, setF32, f32At);
+from gguf import (Gguf, GgufError, Tensor);
+from kernels import (rowBytes, vectorKind, expandRow, Q8_0, Q8_K, F32);
+from pool import (Pool);
+from jobs import (QUANTIZE, MATMUL, NORM, ROPE, STORE_KV, ATTENTION, SILU, ADD, MATMUL_ROWS);
+
+pub class ContextFull : Exception {}
+
+struct Layer {
+    pub var attnNorm: Tensor;
+    pub var q: Tensor;
+    pub var k: Tensor;
+    pub var v: Tensor;
+    pub var o: Tensor;
+    pub var ffnNorm: Tensor;
+    pub var gate: Tensor;
+    pub var up: Tensor;
+    pub var down: Tensor;
+    pub var keys: int;
+    pub var values: int;
+}
+
+pub class Model {
+    pub let vocabSize: int;
+    pub let width: int;
+    pub let layerCount: int;
+    pub let heads: int;
+    pub let kvHeads: int;
+    pub let headSize: int;
+    pub let ffn: int;
+    pub let trainedContext: int;
+    ## Tokens that the cache holds.
+    pub let context: int;
+    ## Tokens that one step computes at most.
+    pub let batch: int;
+    ## Tokens in the cache.
+    pub var used: int = 0;
+    let pool: Pool;
+    let embedding: Tensor;
+    let outputNorm: Tensor;
+    let output: Tensor;
+    let layers: list[Layer];
+    # The rotation of each pair of a head for position 1, in radians.
+    let freqs: list[float];
+    let eps: int;
+    # Work memory for one batch.
+    let x: int;
+    let normed: int;
+    let packed: int;
+    let qs: int;
+    let ks: int;
+    let vs: int;
+    let att: int;
+    let attOut: int;
+    let gates: int;
+    let ups: int;
+    let angles: int;
+    let scores: int;
+    let logits: int;
+
+    new(g: Gguf, pool: Pool, context: int, batch: int) {
+        let arch = g.string("general.architecture", "");
+        if (arch != "llama") {
+            throw GgufError(i"the architecture '{$ arch $}' is not supported; this program runs 'llama' models");
+        }
+        if (g.int("llama.expert_count", 0) > 0) {
+            throw GgufError("mixture-of-experts models are not supported");
+        }
+        this.pool = pool;
+        this.width = g.needInt("llama.embedding_length");
+        this.layerCount = g.needInt("llama.block_count");
+        this.heads = g.needInt("llama.attention.head_count");
+        this.kvHeads = g.int("llama.attention.head_count_kv", this.heads);
+        this.ffn = g.needInt("llama.feed_forward_length");
+        this.trainedContext = g.int("llama.context_length", 2048);
+        check(this.width, 1 << 20, "embedding_length");
+        check(this.layerCount, 1 << 12, "block_count");
+        check(this.heads, this.width, "head_count");
+        check(this.kvHeads, this.heads, "head_count_kv");
+        check(this.ffn, 1 << 24, "feed_forward_length");
+        check(this.trainedContext, 1 << 30, "context_length");
+        this.headSize = g.int("llama.attention.key_length", this.width // this.heads);
+        check(this.headSize, 1 << 16, "key_length");
+        if (this.heads % this.kvHeads != 0 or this.headSize % 2 != 0
+                or g.int("llama.attention.value_length", this.headSize) != this.headSize) {
+            throw GgufError("the sizes of the attention heads do not fit together");
+        }
+        this.context = if (context > 0) { context } else if (this.trainedContext < 4096) { this.trainedContext } else { 4096 };
+        this.batch = if (batch < this.context) { batch } else { this.context };
+
+        match g.tensors.get("token_embd.weight") {
+            Some(let t) => {
+                this.vocabSize = t.rows;
+            },
+            None => {
+                throw GgufError("the model has no tensor token_embd.weight");
+            },
+        }
+        let w = this.width;
+        this.embedding = g.tensor("token_embd.weight", w, this.vocabSize);
+        this.outputNorm = floats(g.tensor("output_norm.weight", w, 1));
+        let head: string = if (g.hasTensor("output.weight")) { "output.weight" } else { "token_embd.weight" };
+        this.output = g.tensor(head, w, this.vocabSize);
+        let kvWidth = this.kvHeads * this.headSize;
+        let qWidth = this.heads * this.headSize;
+        var layers: list[Layer] = [];
+        for (i in 0..this.layerCount) {
+            let p = i"blk.{$ i $}.";
+            for (name in ["attn_q.bias", "attn_output.bias", "ffn_gate.bias", "ffn_down.bias"]) {
+                if (g.hasTensor(p + name)) {
+                    throw GgufError(i"tensor {$ p + name $}: bias tensors are not supported");
+                }
+            }
+            layers.push(Layer(
+                attnNorm = floats(g.tensor(p + "attn_norm.weight", w, 1)),
+                q = g.tensor(p + "attn_q.weight", w, qWidth),
+                k = g.tensor(p + "attn_k.weight", w, kvWidth),
+                v = g.tensor(p + "attn_v.weight", w, kvWidth),
+                o = g.tensor(p + "attn_output.weight", qWidth, w),
+                ffnNorm = floats(g.tensor(p + "ffn_norm.weight", w, 1)),
+                gate = g.tensor(p + "ffn_gate.weight", w, this.ffn),
+                up = g.tensor(p + "ffn_up.weight", w, this.ffn),
+                down = g.tensor(p + "ffn_down.weight", this.ffn, w),
+                keys = alloc(2 * kvWidth * this.context),
+                values = alloc(2 * kvWidth * this.context)));
+        }
+        this.layers = layers;
+        this.freqs = frequencies(g, this.headSize);
+        this.eps = alloc(4);
+        setF32(this.eps, 0, g.float("llama.attention.layer_norm_rms_epsilon", 0.00001) as float32);
+
+        let n = this.batch;
+        let widest = maxOf(maxOf(w, qWidth), this.ffn);
+        this.x = alloc(4 * n * w);
+        this.normed = alloc(4 * n * w);
+        this.packed = alloc(n * (rowBytes(Q8_K, widest) + rowBytes(Q8_0, widest)));
+        this.qs = alloc(4 * n * qWidth);
+        this.ks = alloc(4 * n * kvWidth);
+        this.vs = alloc(4 * n * kvWidth);
+        this.att = alloc(4 * n * qWidth);
+        this.attOut = alloc(4 * n * w);
+        this.gates = alloc(4 * n * this.ffn);
+        this.ups = alloc(4 * n * this.ffn);
+        this.angles = alloc(4 * n * this.headSize);
+        this.scores = alloc(4 * n * this.heads * this.context);
+        this.logits = alloc(4 * this.vocabSize);
+    }
+
+    ## The bytes of the key/value cache.
+    pub func cacheBytes(): int {
+        return 4 * this.layerCount * this.kvHeads * this.headSize * this.context;
+    }
+
+    # dst = weights * x for `tokens` rows of x.
+    func multiply(dst: int, t: Tensor, x: int, tokens: int): void {
+        let stride = rowBytes(t.kind, t.cols);
+        let parts = (t.rows + MATMUL_ROWS - 1) // MATMUL_ROWS;
+        let form = vectorKind(t.kind);
+        if (form != F32) {
+            let xStride = rowBytes(form, t.cols);
+            this.pool.run(QUANTIZE, tokens, [this.packed, xStride, x, t.cols, form]);
+            this.pool.run(MATMUL, parts, [dst, t.data, t.kind, stride, t.cols, t.rows, this.packed, xStride, tokens]);
+        } else {
+            this.pool.run(MATMUL, parts, [dst, t.data, t.kind, stride, t.cols, t.rows, x, 4 * t.cols, tokens]);
+        }
+    }
+
+    ## Adds tokens to the context. The result is the address of the `vocabSize` logits (float32) after the last one, good
+    ## until the next call.
+    pub modifier func eval(tokens: list[int]): int {
+        if (this.used + tokens.len() > this.context) {
+            throw ContextFull(i"the context of {$ this.context $} tokens is full");
+        }
+        for (t in tokens) {
+            if (t < 0 or t >= this.vocabSize) {
+                throw ValueError(i"token {$ t $} is not in the vocabulary");
+            }
+        }
+        var at = 0;
+        while (at < tokens.len()) {
+            let n = if (tokens.len() - at < this.batch) { tokens.len() - at } else { this.batch };
+            this.step(tokens, at, n);
+            at = at + n;
+            this.used = this.used + n;
+        }
+        let last = this.normed;
+        this.pool.run(NORM, 1, [last, this.x + 4 * this.width * (lastOf(tokens.len(), this.batch) - 1),
+            this.outputNorm.data, this.width, this.eps]);
+        this.multiply(this.logits, this.output, last, 1);
+        return this.logits;
+    }
+
+    # Runs the layers for tokens[at .. at + n]. The result is in this.x.
+    func step(tokens: list[int], at: int, n: int): void {
+        let w = this.width;
+        let first = this.used;
+        let embStride = rowBytes(this.embedding.kind, w);
+        for (t in 0..n) {
+            expandRow(this.embedding.kind, this.x + 4 * w * t, this.embedding.data + tokens[at + t] * embStride, w);
+            this.setAngles(t, first + t);
+        }
+        for (l in this.layers) {
+            this.pool.run(NORM, n, [this.normed, this.x, l.attnNorm.data, w, this.eps]);
+            this.multiply(this.qs, l.q, this.normed, n);
+            this.multiply(this.ks, l.k, this.normed, n);
+            this.multiply(this.vs, l.v, this.normed, n);
+            this.pool.run(ROPE, n, [this.qs, this.heads, this.headSize, this.angles]);
+            this.pool.run(ROPE, n, [this.ks, this.kvHeads, this.headSize, this.angles]);
+            this.pool.run(STORE_KV, n, [l.keys, this.ks, this.kvHeads, this.headSize, first, this.context]);
+            this.pool.run(STORE_KV, n, [l.values, this.vs, this.kvHeads, this.headSize, first, this.context]);
+            this.pool.run(ATTENTION, n * this.heads, [this.att, this.qs, l.keys, l.values, this.heads, this.kvHeads,
+                this.headSize, first, this.context, this.scores]);
+            this.multiply(this.attOut, l.o, this.att, n);
+            this.pool.run(ADD, n, [this.x, this.attOut, w]);
+
+            this.pool.run(NORM, n, [this.normed, this.x, l.ffnNorm.data, w, this.eps]);
+            this.multiply(this.gates, l.gate, this.normed, n);
+            this.multiply(this.ups, l.up, this.normed, n);
+            this.pool.run(SILU, n, [this.gates, this.ups, this.ffn]);
+            this.multiply(this.attOut, l.down, this.gates, n);
+            this.pool.run(ADD, n, [this.x, this.attOut, w]);
+        }
+    }
+
+    func setAngles(row: int, position: int): void {
+        let table = this.angles + 4 * this.headSize * row;
+        for (i in 0..this.freqs.len()) {
+            let angle = (position as float) * this.freqs[i];
+            setF32(table, 2 * i, cos(angle) as float32);
+            setF32(table, 2 * i + 1, sin(angle) as float32);
+        }
+    }
+
+    ## Forgets the tokens after the first `keep`.
+    pub modifier func rewind(keep: int): void {
+        if (keep >= 0 and keep < this.used) {
+            this.used = keep;
+        }
+    }
+}
+
+func lastOf(count: int, batch: int): int {
+    return if (count % batch == 0) { batch } else { count % batch };
+}
+
+func maxOf(a: int, b: int): int {
+    return if (a > b) { a } else { b };
+}
+
+func check(v: int, limit: int, name: string): void {
+    if (v < 1 or v > limit) {
+        throw GgufError(i"llama.{$ name $} is {$ v $}, which is out of range");
+    }
+}
+
+# A norm weight as float32 values.
+func floats(t: Tensor): Tensor {
+    let p = alloc(4 * t.cols);
+    expandRow(t.kind, p, t.data, t.cols);
+    return Tensor(name = t.name, kind = F32, cols = t.cols, rows = 1, data = p);
+}
+
+func frequencies(g: Gguf, headSize: int): list[float] {
+    let dims = g.int("llama.rope.dimension_count", headSize);
+    if (dims != headSize) {
+        throw GgufError(i"rotating {$ dims $} of {$ headSize $} values of a head is not supported");
+    }
+    let base = g.float("llama.rope.freq_base", 10000.0);
+    let kind = g.string("llama.rope.scaling.type", "none");
+    var scale = 1.0;
+    if (kind == "linear") {
+        let factor = g.float("llama.rope.scaling.factor", 1.0);
+        scale = if (factor > 0.0) { 1.0 / factor } else { 1.0 };
+    } else if (kind != "none") {
+        throw GgufError(i"the rope scaling '{$ kind $}' is not supported");
+    }
+    var out: list[float] = [];
+    let n = headSize // 2;
+    # Llama 3.1 and later divide each frequency by a factor of its own.
+    let factors = if (g.hasTensor("rope_freqs.weight")) { floats(g.tensor("rope_freqs.weight", n, 1)).data } else { 0 };
+    for (i in 0..n) {
+        let f = scale / pow(base, (2 * i) as float / (headSize as float));
+        out.push(if (factors != 0) { f / (f32At(factors, i) as float) } else { f });
+    }
+    return out;
+}

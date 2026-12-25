@@ -1,0 +1,857 @@
+@mode(host.native)
+
+# kernels - the inner loops of ggml: dot products of a weight row with a vector, and conversions.
+#
+# Each kernel has two forms. The portable one is plain Loup. The AVX2 one (with FMA and F16C) is inline assembly, and it
+# is used when the processor has these instructions, unless LOUPY_LLAMA_PORTABLE=1 is in the environment. Both forms
+# compute the same thing; floating point sums are taken in another order, so the last bits can differ.
+#
+# Q4_K and Q6_K are in kquants. Block layouts (ggml-common.h), 32 values each:
+#   Q8_0  float16 scale, 32 x int8                      34 bytes
+#   Q4_0  float16 scale, 16 bytes; byte j holds value j in its low half and value j + 16 in its high half   18 bytes
+
+from core.math import (round, exp, sqrt);
+from cpu import (AVX2);
+from mem import (alloc, bitsToF32, f32ToBits, f32At, setF32, u8At);
+from kquants import (Q4K_BYTES, Q6K_BYTES, Q8K_BYTES, SUPER, dotQ4K, dotQ6K, expandQ4K, expandQ6K, quantizeQ8K);
+
+pub const F32: int = 0;
+pub const F16: int = 1;
+pub const Q4_0: int = 2;
+pub const Q8_0: int = 8;
+pub const Q4_K: int = 12;
+pub const Q6_K: int = 14;
+## The form of the vector for Q4_K and Q6_K rows; no tensor of a file has it.
+pub const Q8_K: int = 15;
+
+pub const BLOCK: int = 32;
+pub const Q8_BYTES: int = 34;
+pub const Q4_BYTES: int = 18;
+
+## The name of a tensor type, "" for one that this program cannot use.
+pub func kindName(kind: int): string {
+    return match kind {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        8 => "Q8_0",
+        12 => "Q4_K",
+        14 => "Q6_K",
+        _ => "",
+    };
+}
+
+## The bytes of a row of `n` values.
+pub func rowBytes(kind: int, n: int): int {
+    return match kind {
+        0 => n * 4,
+        1 => n * 2,
+        2 => (n // BLOCK) * Q4_BYTES,
+        8 => (n // BLOCK) * Q8_BYTES,
+        12 => (n // SUPER) * Q4K_BYTES,
+        14 => (n // SUPER) * Q6K_BYTES,
+        15 => (n // SUPER) * Q8K_BYTES,
+        _ => 0,
+    };
+}
+
+## The type that a vector must have to be multiplied with rows of type `kind`.
+pub func vectorKind(kind: int): int {
+    return match kind {
+        2 => Q8_0,
+        8 => Q8_0,
+        12 => Q8_K,
+        14 => Q8_K,
+        _ => F32,
+    };
+}
+
+## The values in a block of the type; a row is a whole number of blocks.
+pub func blockSize(kind: int): int {
+    return match kind {
+        2 => BLOCK,
+        8 => BLOCK,
+        12 => SUPER,
+        14 => SUPER,
+        _ => 1,
+    };
+}
+
+# ---------------------------------------------------------------------------------------------------- portable kernels
+
+@unsafe("a and b hold n float32 values")
+pub func dotF32Portable(a: int, b: int, n: int): float32 {
+    @unsafe("overlay") let x: buffer[float32, 4294967295] = a;
+    @unsafe("overlay") let y: buffer[float32, 4294967295] = b;
+    var acc: buffer[float32, 16];
+    for (k in 0..16) {
+        acc[k] = 0.0f32;
+    }
+    var i = 0;
+    while (i + 16 <= n) {
+        for (k in 0..16) {
+            acc[k] = acc[k] + x[i + k] * y[i + k];
+        }
+        i = i + 16;
+    }
+    var s = 0.0f32;
+    for (k in 0..16) {
+        s = s + acc[k];
+    }
+    while (i < n) {
+        s = s + x[i] * y[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+@unsafe("a holds n float16 values, b holds n float32 values")
+pub func dotF16Portable(a: int, b: int, n: int): float32 {
+    @unsafe("overlay") let x: buffer[float16, 4294967295] = a;
+    @unsafe("overlay") let y: buffer[float32, 4294967295] = b;
+    var s = 0.0f32;
+    for (i in 0..n) {
+        s = s + (x[i] as float32) * y[i];
+    }
+    return s;
+}
+
+@unsafe("a and b hold n / 32 blocks of Q8_0")
+pub func dotQ8Portable(a: int, b: int, n: int): float32 {
+    @unsafe("overlay") let xh: buffer[float16, 4294967295] = a;
+    @unsafe("overlay") let yh: buffer[float16, 4294967295] = b;
+    @unsafe("overlay") let x: buffer[int8, 4294967295] = a;
+    @unsafe("overlay") let y: buffer[int8, 4294967295] = b;
+    var sum = 0.0f32;
+    for (k in 0..(n // BLOCK)) {
+        let at = k * Q8_BYTES + 2;
+        var s: wrapping int = 0;
+        for (j in 0..BLOCK) {
+            s = s + (x[at + j] as wrapping int) * (y[at + j] as wrapping int);
+        }
+        let scale = (xh[k * 17] as float32) * (yh[k * 17] as float32);
+        sum = sum + ((s as int) as float32) * scale;
+    }
+    return sum;
+}
+
+@unsafe("a holds n / 32 blocks of Q4_0, b as many of Q8_0")
+pub func dotQ4Portable(a: int, b: int, n: int): float32 {
+    @unsafe("overlay") let xh: buffer[float16, 4294967295] = a;
+    @unsafe("overlay") let yh: buffer[float16, 4294967295] = b;
+    @unsafe("overlay") let x: buffer[uint8, 4294967295] = a;
+    @unsafe("overlay") let y: buffer[int8, 4294967295] = b;
+    var sum = 0.0f32;
+    for (k in 0..(n // BLOCK)) {
+        let xa = k * Q4_BYTES + 2;
+        let ya = k * Q8_BYTES + 2;
+        var s: wrapping int = 0;
+        for (j in 0..16) {
+            let v = x[xa + j] as int;
+            s = s + (((v & 15) - 8) as wrapping int) * (y[ya + j] as wrapping int);
+            s = s + (((v >> 4) - 8) as wrapping int) * (y[ya + j + 16] as wrapping int);
+        }
+        let scale = (xh[k * 9] as float32) * (yh[k * 17] as float32);
+        sum = sum + ((s as int) as float32) * scale;
+    }
+    return sum;
+}
+
+@unsafe("src holds n float32 values, dst has room for n / 32 blocks of Q8_0")
+pub func quantizeQ8Portable(dst: int, src: int, n: int): void {
+    @unsafe("overlay") let x: buffer[float32, 4294967295] = src;
+    @unsafe("overlay") var h: buffer[float16, 4294967295] = dst;
+    @unsafe("overlay") var q: buffer[int8, 4294967295] = dst;
+    for (k in 0..(n // BLOCK)) {
+        var top = 0.0f32;
+        for (j in 0..BLOCK) {
+            let v = x[k * BLOCK + j];
+            let m = if (v < 0.0f32) { 0.0f32 - v } else { v };
+            if (m > top) {
+                top = m;
+            }
+        }
+        let d = top / 127.0f32;
+        let inv = if (d != 0.0f32) { 1.0f32 / d } else { 0.0f32 };
+        h[k * 17] = d as float16;
+        for (j in 0..BLOCK) {
+            q[k * Q8_BYTES + 2 + j] = (round((x[k * BLOCK + j] * inv) as float) as int) as int8;
+        }
+    }
+}
+
+@unsafe("y holds n float32 values, x holds n float16 values")
+pub func addScaledF16Portable(y: int, x: int, a: float32, n: int): void {
+    @unsafe("overlay") var d: buffer[float32, 4294967295] = y;
+    @unsafe("overlay") let s: buffer[float16, 4294967295] = x;
+    for (i in 0..n) {
+        d[i] = d[i] + a * (s[i] as float32);
+    }
+}
+
+# -------------------------------------------------------------------------------------------------------- AVX2 kernels
+
+@unsafe("asm: a and b hold n float32 values, n a multiple of 8")
+func dotF32Avx2(a: int, b: int, n: int): float32 {
+    var r: int = 0;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vxorps ymm0, ymm0, ymm0"
+            "vxorps ymm1, ymm1, ymm1"
+            "vxorps ymm2, ymm2, ymm2"
+            "vxorps ymm3, ymm3, ymm3"
+            "2: cmp rdx, 32"
+            "jl 3f"
+            "vmovups ymm4, ymmword ptr [rdi]"
+            "vmovups ymm5, ymmword ptr [rdi + 32]"
+            "vmovups ymm6, ymmword ptr [rdi + 64]"
+            "vmovups ymm7, ymmword ptr [rdi + 96]"
+            "vfmadd231ps ymm0, ymm4, ymmword ptr [rsi]"
+            "vfmadd231ps ymm1, ymm5, ymmword ptr [rsi + 32]"
+            "vfmadd231ps ymm2, ymm6, ymmword ptr [rsi + 64]"
+            "vfmadd231ps ymm3, ymm7, ymmword ptr [rsi + 96]"
+            "add rdi, 128"
+            "add rsi, 128"
+            "sub rdx, 32"
+            "jmp 2b"
+            "3: cmp rdx, 8"
+            "jl 4f"
+            "vmovups ymm4, ymmword ptr [rdi]"
+            "vfmadd231ps ymm0, ymm4, ymmword ptr [rsi]"
+            "add rdi, 32"
+            "add rsi, 32"
+            "sub rdx, 8"
+            "jmp 3b"
+            "4: vaddps ymm0, ymm0, ymm1"
+            "vaddps ymm2, ymm2, ymm3"
+            "vaddps ymm0, ymm0, ymm2"
+            "vextractf128 xmm1, ymm0, 1"
+            "vaddps xmm0, xmm0, xmm1"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vmovd eax, xmm0"
+            "vzeroupper"
+            out: r = "rax"
+            in: "rdi" = a, "rsi" = b, "rdx" = n
+            clobbers: ["rdi", "rsi", "rdx", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "memory", "cc"]
+        }
+    }
+    return bitsToF32(r);
+}
+
+@unsafe("asm: a holds n float16 values, b holds n float32 values, n a multiple of 8")
+func dotF16Avx2(a: int, b: int, n: int): float32 {
+    var r: int = 0;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vxorps ymm0, ymm0, ymm0"
+            "vxorps ymm1, ymm1, ymm1"
+            "vxorps ymm2, ymm2, ymm2"
+            "vxorps ymm3, ymm3, ymm3"
+            "2: cmp rdx, 32"
+            "jl 3f"
+            "vcvtph2ps ymm4, xmmword ptr [rdi]"
+            "vcvtph2ps ymm5, xmmword ptr [rdi + 16]"
+            "vcvtph2ps ymm6, xmmword ptr [rdi + 32]"
+            "vcvtph2ps ymm7, xmmword ptr [rdi + 48]"
+            "vfmadd231ps ymm0, ymm4, ymmword ptr [rsi]"
+            "vfmadd231ps ymm1, ymm5, ymmword ptr [rsi + 32]"
+            "vfmadd231ps ymm2, ymm6, ymmword ptr [rsi + 64]"
+            "vfmadd231ps ymm3, ymm7, ymmword ptr [rsi + 96]"
+            "add rdi, 64"
+            "add rsi, 128"
+            "sub rdx, 32"
+            "jmp 2b"
+            "3: cmp rdx, 8"
+            "jl 4f"
+            "vcvtph2ps ymm4, xmmword ptr [rdi]"
+            "vfmadd231ps ymm0, ymm4, ymmword ptr [rsi]"
+            "add rdi, 16"
+            "add rsi, 32"
+            "sub rdx, 8"
+            "jmp 3b"
+            "4: vaddps ymm0, ymm0, ymm1"
+            "vaddps ymm2, ymm2, ymm3"
+            "vaddps ymm0, ymm0, ymm2"
+            "vextractf128 xmm1, ymm0, 1"
+            "vaddps xmm0, xmm0, xmm1"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vmovd eax, xmm0"
+            "vzeroupper"
+            out: r = "rax"
+            in: "rdi" = a, "rsi" = b, "rdx" = n
+            clobbers: ["rdi", "rsi", "rdx", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "memory", "cc"]
+        }
+    }
+    return bitsToF32(r);
+}
+
+# The product of two int8 vectors: |x| * (y with the sign of x), added in pairs to int16, then in pairs to int32.
+@unsafe("asm: a and b hold nb blocks of Q8_0")
+func dotQ8Avx2(a: int, b: int, nb: int): float32 {
+    var r: int = 0;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vxorps ymm0, ymm0, ymm0"
+            "vxorps ymm8, ymm8, ymm8"
+            "vpcmpeqw ymm7, ymm7, ymm7"
+            "vpsrlw ymm7, ymm7, 15"
+            "2: cmp rdx, 2"
+            "jl 3f"
+            "vmovdqu ymm1, ymmword ptr [rdi + 2]"
+            "vmovdqu ymm2, ymmword ptr [rsi + 2]"
+            "vpsignb ymm3, ymm1, ymm1"
+            "vpsignb ymm2, ymm2, ymm1"
+            "vpmaddubsw ymm2, ymm3, ymm2"
+            "vpmaddwd ymm2, ymm2, ymm7"
+            "vcvtdq2ps ymm2, ymm2"
+            "movzx eax, word ptr [rdi]"
+            "movzx ecx, word ptr [rsi]"
+            "vmovd xmm5, eax"
+            "vmovd xmm6, ecx"
+            "vcvtph2ps xmm5, xmm5"
+            "vcvtph2ps xmm6, xmm6"
+            "vmulss xmm5, xmm5, xmm6"
+            "vbroadcastss ymm5, xmm5"
+            "vfmadd231ps ymm0, ymm5, ymm2"
+            "vmovdqu ymm1, ymmword ptr [rdi + 36]"
+            "vmovdqu ymm2, ymmword ptr [rsi + 36]"
+            "vpsignb ymm3, ymm1, ymm1"
+            "vpsignb ymm2, ymm2, ymm1"
+            "vpmaddubsw ymm2, ymm3, ymm2"
+            "vpmaddwd ymm2, ymm2, ymm7"
+            "vcvtdq2ps ymm2, ymm2"
+            "movzx eax, word ptr [rdi + 34]"
+            "movzx ecx, word ptr [rsi + 34]"
+            "vmovd xmm5, eax"
+            "vmovd xmm6, ecx"
+            "vcvtph2ps xmm5, xmm5"
+            "vcvtph2ps xmm6, xmm6"
+            "vmulss xmm5, xmm5, xmm6"
+            "vbroadcastss ymm5, xmm5"
+            "vfmadd231ps ymm8, ymm5, ymm2"
+            "add rdi, 68"
+            "add rsi, 68"
+            "sub rdx, 2"
+            "jmp 2b"
+            "3: test rdx, rdx"
+            "jz 4f"
+            "vmovdqu ymm1, ymmword ptr [rdi + 2]"
+            "vmovdqu ymm2, ymmword ptr [rsi + 2]"
+            "vpsignb ymm3, ymm1, ymm1"
+            "vpsignb ymm2, ymm2, ymm1"
+            "vpmaddubsw ymm2, ymm3, ymm2"
+            "vpmaddwd ymm2, ymm2, ymm7"
+            "vcvtdq2ps ymm2, ymm2"
+            "movzx eax, word ptr [rdi]"
+            "movzx ecx, word ptr [rsi]"
+            "vmovd xmm5, eax"
+            "vmovd xmm6, ecx"
+            "vcvtph2ps xmm5, xmm5"
+            "vcvtph2ps xmm6, xmm6"
+            "vmulss xmm5, xmm5, xmm6"
+            "vbroadcastss ymm5, xmm5"
+            "vfmadd231ps ymm0, ymm5, ymm2"
+            "4: vaddps ymm0, ymm0, ymm8"
+            "vextractf128 xmm1, ymm0, 1"
+            "vaddps xmm0, xmm0, xmm1"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vmovd eax, xmm0"
+            "vzeroupper"
+            out: r = "rax"
+            in: "rdi" = a, "rsi" = b, "rdx" = nb
+            clobbers: ["rdi", "rsi", "rdx", "rcx", "ymm0", "ymm1", "ymm2", "ymm3", "ymm5", "ymm6", "ymm7", "ymm8", "memory", "cc"]
+        }
+    }
+    return bitsToF32(r);
+}
+
+@unsafe("asm: a holds nb blocks of Q4_0, b as many of Q8_0")
+func dotQ4Avx2(a: int, b: int, nb: int): float32 {
+    var r: int = 0;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vxorps ymm0, ymm0, ymm0"
+            "vxorps ymm8, ymm8, ymm8"
+            "vpcmpeqw ymm7, ymm7, ymm7"
+            "vpsrlw ymm7, ymm7, 15"
+            "mov eax, 0x0f0f0f0f"
+            "vmovd xmm9, eax"
+            "vpbroadcastd ymm9, xmm9"
+            "mov eax, 0x08080808"
+            "vmovd xmm10, eax"
+            "vpbroadcastd ymm10, xmm10"
+            "2: cmp rdx, 2"
+            "jl 3f"
+            "vmovdqu xmm1, xmmword ptr [rdi + 2]"
+            "vpsrlw xmm2, xmm1, 4"
+            "vinserti128 ymm1, ymm1, xmm2, 1"
+            "vpand ymm1, ymm1, ymm9"
+            "vpsubb ymm1, ymm1, ymm10"
+            "vmovdqu ymm2, ymmword ptr [rsi + 2]"
+            "vpsignb ymm3, ymm1, ymm1"
+            "vpsignb ymm2, ymm2, ymm1"
+            "vpmaddubsw ymm2, ymm3, ymm2"
+            "vpmaddwd ymm2, ymm2, ymm7"
+            "vcvtdq2ps ymm2, ymm2"
+            "movzx eax, word ptr [rdi]"
+            "movzx ecx, word ptr [rsi]"
+            "vmovd xmm5, eax"
+            "vmovd xmm6, ecx"
+            "vcvtph2ps xmm5, xmm5"
+            "vcvtph2ps xmm6, xmm6"
+            "vmulss xmm5, xmm5, xmm6"
+            "vbroadcastss ymm5, xmm5"
+            "vfmadd231ps ymm0, ymm5, ymm2"
+            "vmovdqu xmm1, xmmword ptr [rdi + 20]"
+            "vpsrlw xmm2, xmm1, 4"
+            "vinserti128 ymm1, ymm1, xmm2, 1"
+            "vpand ymm1, ymm1, ymm9"
+            "vpsubb ymm1, ymm1, ymm10"
+            "vmovdqu ymm2, ymmword ptr [rsi + 36]"
+            "vpsignb ymm3, ymm1, ymm1"
+            "vpsignb ymm2, ymm2, ymm1"
+            "vpmaddubsw ymm2, ymm3, ymm2"
+            "vpmaddwd ymm2, ymm2, ymm7"
+            "vcvtdq2ps ymm2, ymm2"
+            "movzx eax, word ptr [rdi + 18]"
+            "movzx ecx, word ptr [rsi + 34]"
+            "vmovd xmm5, eax"
+            "vmovd xmm6, ecx"
+            "vcvtph2ps xmm5, xmm5"
+            "vcvtph2ps xmm6, xmm6"
+            "vmulss xmm5, xmm5, xmm6"
+            "vbroadcastss ymm5, xmm5"
+            "vfmadd231ps ymm8, ymm5, ymm2"
+            "add rdi, 36"
+            "add rsi, 68"
+            "sub rdx, 2"
+            "jmp 2b"
+            "3: test rdx, rdx"
+            "jz 4f"
+            "vmovdqu xmm1, xmmword ptr [rdi + 2]"
+            "vpsrlw xmm2, xmm1, 4"
+            "vinserti128 ymm1, ymm1, xmm2, 1"
+            "vpand ymm1, ymm1, ymm9"
+            "vpsubb ymm1, ymm1, ymm10"
+            "vmovdqu ymm2, ymmword ptr [rsi + 2]"
+            "vpsignb ymm3, ymm1, ymm1"
+            "vpsignb ymm2, ymm2, ymm1"
+            "vpmaddubsw ymm2, ymm3, ymm2"
+            "vpmaddwd ymm2, ymm2, ymm7"
+            "vcvtdq2ps ymm2, ymm2"
+            "movzx eax, word ptr [rdi]"
+            "movzx ecx, word ptr [rsi]"
+            "vmovd xmm5, eax"
+            "vmovd xmm6, ecx"
+            "vcvtph2ps xmm5, xmm5"
+            "vcvtph2ps xmm6, xmm6"
+            "vmulss xmm5, xmm5, xmm6"
+            "vbroadcastss ymm5, xmm5"
+            "vfmadd231ps ymm0, ymm5, ymm2"
+            "4: vaddps ymm0, ymm0, ymm8"
+            "vextractf128 xmm1, ymm0, 1"
+            "vaddps xmm0, xmm0, xmm1"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vmovd eax, xmm0"
+            "vzeroupper"
+            out: r = "rax"
+            in: "rdi" = a, "rsi" = b, "rdx" = nb
+            clobbers: ["rdi", "rsi", "rdx", "rcx", "ymm0", "ymm1", "ymm2", "ymm3", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "memory", "cc"]
+        }
+    }
+    return bitsToF32(r);
+}
+
+# Rounds to the nearest even number at a tie, as ggml's AVX2 code does; the portable form rounds a tie away from zero, as
+# ggml's reference code does.
+@unsafe("asm: src holds nb * 32 float32 values, dst has room for nb blocks of Q8_0")
+func quantizeQ8Avx2(dst: int, src: int, nb: int): void {
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vpcmpeqd ymm15, ymm15, ymm15"
+            "vpsrld ymm15, ymm15, 1"
+            "mov eax, 0x42fe0000"
+            "vmovd xmm14, eax"
+            "mov eax, 0x3f800000"
+            "vmovd xmm13, eax"
+            "test rdx, rdx"
+            "jz 3f"
+            "2: vmovups ymm0, ymmword ptr [rsi]"
+            "vmovups ymm1, ymmword ptr [rsi + 32]"
+            "vmovups ymm2, ymmword ptr [rsi + 64]"
+            "vmovups ymm3, ymmword ptr [rsi + 96]"
+            "vandps ymm4, ymm0, ymm15"
+            "vandps ymm5, ymm1, ymm15"
+            "vandps ymm6, ymm2, ymm15"
+            "vandps ymm7, ymm3, ymm15"
+            "vmaxps ymm4, ymm4, ymm5"
+            "vmaxps ymm6, ymm6, ymm7"
+            "vmaxps ymm4, ymm4, ymm6"
+            "vextractf128 xmm5, ymm4, 1"
+            "vmaxps xmm4, xmm4, xmm5"
+            "vmovhlps xmm5, xmm4, xmm4"
+            "vmaxps xmm4, xmm4, xmm5"
+            "vmovshdup xmm5, xmm4"
+            "vmaxss xmm4, xmm4, xmm5"
+            "vdivss xmm4, xmm4, xmm14"
+            "vcvtps2ph xmm5, xmm4, 0"
+            "vmovd eax, xmm5"
+            "mov word ptr [rdi], ax"
+            "vxorps xmm6, xmm6, xmm6"
+            "vdivss xmm5, xmm13, xmm4"
+            "vcmpneqss xmm7, xmm4, xmm6"
+            "vandps xmm5, xmm5, xmm7"
+            "vbroadcastss ymm5, xmm5"
+            "vmulps ymm0, ymm0, ymm5"
+            "vmulps ymm1, ymm1, ymm5"
+            "vmulps ymm2, ymm2, ymm5"
+            "vmulps ymm3, ymm3, ymm5"
+            "vcvtps2dq ymm0, ymm0"
+            "vcvtps2dq ymm1, ymm1"
+            "vcvtps2dq ymm2, ymm2"
+            "vcvtps2dq ymm3, ymm3"
+            "vpackssdw ymm0, ymm0, ymm1"
+            "vpackssdw ymm2, ymm2, ymm3"
+            "vpermq ymm0, ymm0, 0xd8"
+            "vpermq ymm2, ymm2, 0xd8"
+            "vpacksswb ymm0, ymm0, ymm2"
+            "vpermq ymm0, ymm0, 0xd8"
+            "vmovdqu ymmword ptr [rdi + 2], ymm0"
+            "add rdi, 34"
+            "add rsi, 128"
+            "dec rdx"
+            "jnz 2b"
+            "3: vzeroupper"
+            in: "rdi" = dst, "rsi" = src, "rdx" = nb
+            clobbers: ["rax", "rdi", "rsi", "rdx", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm13", "ymm14", "ymm15", "memory", "cc"]
+        }
+    }
+}
+
+@unsafe("asm: y holds n float32 values, x holds n float16 values, n a multiple of 8")
+func addScaledF16Avx2(y: int, x: int, a: float32, n: int): void {
+    let bits = f32ToBits(a);
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vmovd xmm0, ecx"
+            "vbroadcastss ymm0, xmm0"
+            "2: cmp rdx, 8"
+            "jl 3f"
+            "vcvtph2ps ymm1, xmmword ptr [rsi]"
+            "vfmadd213ps ymm1, ymm0, ymmword ptr [rdi]"
+            "vmovups ymmword ptr [rdi], ymm1"
+            "add rsi, 16"
+            "add rdi, 32"
+            "sub rdx, 8"
+            "jmp 2b"
+            "3: vzeroupper"
+            in: "rdi" = y, "rsi" = x, "rdx" = n, "rcx" = bits
+            clobbers: ["rdi", "rsi", "rdx", "ymm0", "ymm1", "memory", "cc"]
+        }
+    }
+}
+
+# exp for eight values at once: ggml_v_expf of ggml (vec.h), from the optimized routines of Arm. The argument is kept in
+# [-87.3, 87.3], so there are no special cases; the error is below 2 units in the last place. EXP is the address of its
+# constants, eight copies of each:
+#   the bounds, 1/ln 2, 1.5 * 2^23, ln 2 in two parts, the five coefficients with 1.0 before the last one
+func expTable(): int {
+    let bits = [0xc2ae999a, 0x42ae999a, 0x3fb8aa3b, 0x4b400000, 0x3f317200, 0x35bfbe8e, 0x3c072010, 0x3d2b9f17,
+        0x3e2aaf33, 0x3efffedb, 0x3f800000, 0x3f7ffff6];
+    let p = alloc(32 * bits.len());
+    for (i in 0..bits.len()) {
+        for (j in 0..8) {
+            setF32(p, 8 * i + j, bitsToF32(bits[i]));
+        }
+    }
+    return p;
+}
+
+let EXP: int = expTable();
+
+@unsafe("asm: x and y hold n float32 values, n a multiple of 8 above 0")
+func siluTimesAvx2(y: int, x: int, n: int): void {
+    let table = EXP;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vmovups ymm13, ymmword ptr [rcx + 64]"
+            "vmovups ymm12, ymmword ptr [rcx + 96]"
+            "vmovups ymm11, ymmword ptr [rcx + 128]"
+            "vmovups ymm10, ymmword ptr [rcx + 160]"
+            "vmovups ymm9, ymmword ptr [rcx + 192]"
+            "vmovups ymm8, ymmword ptr [rcx + 224]"
+            "vmovups ymm7, ymmword ptr [rcx + 256]"
+            "vmovups ymm6, ymmword ptr [rcx + 288]"
+            "vmovups ymm4, ymmword ptr [rcx + 320]"
+            "2: vxorps ymm0, ymm0, ymm0"
+            "vsubps ymm0, ymm0, ymmword ptr [rdi]"
+            "vmaxps ymm0, ymm0, ymmword ptr [rcx]"
+            "vminps ymm0, ymm0, ymmword ptr [rcx + 32]"
+            "vmovaps ymm1, ymm0"
+            "vfmadd213ps ymm1, ymm13, ymm12"
+            "vsubps ymm2, ymm1, ymm12"
+            "vfnmadd231ps ymm0, ymm2, ymm11"
+            "vfnmadd231ps ymm0, ymm2, ymm10"
+            "vpslld ymm1, ymm1, 23"
+            "vpaddd ymm1, ymm1, ymm4"
+            "vmulps ymm2, ymm0, ymm0"
+            "vmovaps ymm3, ymm9"
+            "vfmadd213ps ymm3, ymm0, ymm8"
+            "vmovaps ymm5, ymm7"
+            "vfmadd213ps ymm5, ymm0, ymm6"
+            "vfmadd231ps ymm5, ymm3, ymm2"
+            "vmulps ymm0, ymm0, ymmword ptr [rcx + 352]"
+            "vfmadd231ps ymm0, ymm5, ymm2"
+            "vfmadd213ps ymm0, ymm1, ymm1"
+            "vaddps ymm0, ymm0, ymm4"
+            "vmovups ymm1, ymmword ptr [rdi]"
+            "vdivps ymm0, ymm1, ymm0"
+            "vmulps ymm0, ymm0, ymmword ptr [rsi]"
+            "vmovups ymmword ptr [rdi], ymm0"
+            "add rdi, 32"
+            "add rsi, 32"
+            "sub rdx, 8"
+            "jnz 2b"
+            "vzeroupper"
+            in: "rdi" = y, "rsi" = x, "rdx" = n, "rcx" = table
+            clobbers: ["rdi", "rsi", "rdx", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "memory", "cc"]
+        }
+    }
+}
+
+# x[i] = exp(x[i] - top); the result is the sum.
+@unsafe("asm: x holds n float32 values, n a multiple of 8 above 0")
+func expSumAvx2(x: int, top: float32, n: int): float32 {
+    let table = EXP;
+    var r: int = 0;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "vmovups ymm13, ymmword ptr [rcx + 64]"
+            "vmovups ymm12, ymmword ptr [rcx + 96]"
+            "vmovups ymm11, ymmword ptr [rcx + 128]"
+            "vmovups ymm10, ymmword ptr [rcx + 160]"
+            "vmovups ymm9, ymmword ptr [rcx + 192]"
+            "vmovups ymm8, ymmword ptr [rcx + 224]"
+            "vmovups ymm7, ymmword ptr [rcx + 256]"
+            "vmovups ymm6, ymmword ptr [rcx + 288]"
+            "vmovups ymm4, ymmword ptr [rcx + 320]"
+            "vxorps ymm15, ymm15, ymm15"
+            "vmovd xmm14, esi"
+            "vbroadcastss ymm14, xmm14"
+            "2: vmovups ymm0, ymmword ptr [rdi]"
+            "vsubps ymm0, ymm0, ymm14"
+            "vmaxps ymm0, ymm0, ymmword ptr [rcx]"
+            "vminps ymm0, ymm0, ymmword ptr [rcx + 32]"
+            "vmovaps ymm1, ymm0"
+            "vfmadd213ps ymm1, ymm13, ymm12"
+            "vsubps ymm2, ymm1, ymm12"
+            "vfnmadd231ps ymm0, ymm2, ymm11"
+            "vfnmadd231ps ymm0, ymm2, ymm10"
+            "vpslld ymm1, ymm1, 23"
+            "vpaddd ymm1, ymm1, ymm4"
+            "vmulps ymm2, ymm0, ymm0"
+            "vmovaps ymm3, ymm9"
+            "vfmadd213ps ymm3, ymm0, ymm8"
+            "vmovaps ymm5, ymm7"
+            "vfmadd213ps ymm5, ymm0, ymm6"
+            "vfmadd231ps ymm5, ymm3, ymm2"
+            "vmulps ymm0, ymm0, ymmword ptr [rcx + 352]"
+            "vfmadd231ps ymm0, ymm5, ymm2"
+            "vfmadd213ps ymm0, ymm1, ymm1"
+            "vmovups ymmword ptr [rdi], ymm0"
+            "vaddps ymm15, ymm15, ymm0"
+            "add rdi, 32"
+            "sub rdx, 8"
+            "jnz 2b"
+            "vextractf128 xmm1, ymm15, 1"
+            "vaddps xmm0, xmm15, xmm1"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vhaddps xmm0, xmm0, xmm0"
+            "vmovd eax, xmm0"
+            "vzeroupper"
+            out: r = "rax"
+            in: "rdi" = x, "rsi" = f32ToBits(top), "rdx" = n, "rcx" = table
+            clobbers: ["rdi", "rdx", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "memory", "cc"]
+        }
+    }
+    return bitsToF32(r);
+}
+
+# ------------------------------------------------------------------------------------------------------------- choice
+
+pub func dotF32(a: int, b: int, n: int): float32 {
+    if (AVX2) {
+        let m = n - (n % 8);
+        let s = dotF32Avx2(a, b, m);
+        return if (m == n) { s } else { s + dotF32Portable(a + 4 * m, b + 4 * m, n - m) };
+    }
+    return dotF32Portable(a, b, n);
+}
+
+pub func dotF16(a: int, b: int, n: int): float32 {
+    if (AVX2) {
+        let m = n - (n % 8);
+        let s = dotF16Avx2(a, b, m);
+        return if (m == n) { s } else { s + dotF16Portable(a + 2 * m, b + 4 * m, n - m) };
+    }
+    return dotF16Portable(a, b, n);
+}
+
+pub func dotQ8(a: int, b: int, n: int): float32 {
+    return if (AVX2) { dotQ8Avx2(a, b, n // BLOCK) } else { dotQ8Portable(a, b, n) };
+}
+
+pub func dotQ4(a: int, b: int, n: int): float32 {
+    return if (AVX2) { dotQ4Avx2(a, b, n // BLOCK) } else { dotQ4Portable(a, b, n) };
+}
+
+pub func quantizeQ8(dst: int, src: int, n: int): void {
+    if (AVX2) {
+        quantizeQ8Avx2(dst, src, n // BLOCK);
+    } else {
+        quantizeQ8Portable(dst, src, n);
+    }
+}
+
+## y[i] += a * x[i], x in float16.
+pub func addScaledF16(y: int, x: int, a: float32, n: int): void {
+    if (AVX2) {
+        let m = n - (n % 8);
+        addScaledF16Avx2(y, x, a, m);
+        if (m < n) {
+            addScaledF16Portable(y + 4 * m, x + 2 * m, a, n - m);
+        }
+    } else {
+        addScaledF16Portable(y, x, a, n);
+    }
+}
+
+## A vector in the form of vectorKind: `kind` is Q8_0 or Q8_K.
+pub func quantize(kind: int, dst: int, src: int, n: int): void {
+    if (kind == Q8_K) {
+        quantizeQ8K(dst, src, n);
+    } else {
+        quantizeQ8(dst, src, n);
+    }
+}
+
+## A weight row times a vector in the form of vectorKind(kind).
+pub func dotRow(kind: int, row: int, x: int, n: int): float32 {
+    if (kind == Q4_0) {
+        return dotQ4(row, x, n);
+    }
+    if (kind == Q8_0) {
+        return dotQ8(row, x, n);
+    }
+    if (kind == Q4_K) {
+        return dotQ4K(row, x, n);
+    }
+    if (kind == Q6_K) {
+        return dotQ6K(row, x, n);
+    }
+    if (kind == F16) {
+        return dotF16(row, x, n);
+    }
+    return dotF32(row, x, n);
+}
+
+## A weight row as float32 values.
+@unsafe("src holds a row of n values, dst has room for n float32 values")
+pub func expandRow(kind: int, dst: int, src: int, n: int): void {
+    @unsafe("overlay") var d: buffer[float32, 4294967295] = dst;
+    @unsafe("overlay") let h: buffer[float16, 4294967295] = src;
+    if (kind == F32) {
+        @unsafe("overlay") let f: buffer[float32, 4294967295] = src;
+        for (i in 0..n) {
+            d[i] = f[i];
+        }
+    } else if (kind == F16) {
+        for (i in 0..n) {
+            d[i] = h[i] as float32;
+        }
+    } else if (kind == Q8_0) {
+        @unsafe("overlay") let q: buffer[int8, 4294967295] = src;
+        for (k in 0..(n // BLOCK)) {
+            let s = h[k * 17] as float32;
+            for (j in 0..BLOCK) {
+                d[k * BLOCK + j] = (q[k * Q8_BYTES + 2 + j] as float32) * s;
+            }
+        }
+    } else if (kind == Q4_K) {
+        expandQ4K(dst, src, n);
+    } else if (kind == Q6_K) {
+        expandQ6K(dst, src, n);
+    } else {
+        for (k in 0..(n // BLOCK)) {
+            let s = h[k * 9] as float32;
+            for (j in 0..16) {
+                let v = u8At(src, k * Q4_BYTES + 2 + j);
+                d[k * BLOCK + j] = (((v & 15) - 8) as float32) * s;
+                d[k * BLOCK + j + 16] = (((v >> 4) - 8) as float32) * s;
+            }
+        }
+    }
+}
+
+# ------------------------------------------------------------------------------------------------ element-wise loops
+
+@unsafe("x and y hold n float32 values")
+pub func addTo(y: int, x: int, n: int): void {
+    @unsafe("overlay") var d: buffer[float32, 4294967295] = y;
+    @unsafe("overlay") let s: buffer[float32, 4294967295] = x;
+    for (i in 0..n) {
+        d[i] = d[i] + s[i];
+    }
+}
+
+## dst = x / rms(x) * weight.
+@unsafe("dst, x and weight hold n float32 values")
+pub func rmsNorm(dst: int, x: int, weight: int, n: int, eps: float32): void {
+    @unsafe("overlay") var d: buffer[float32, 4294967295] = dst;
+    @unsafe("overlay") let s: buffer[float32, 4294967295] = x;
+    @unsafe("overlay") let w: buffer[float32, 4294967295] = weight;
+    let mean = dotF32(x, x, n) / (n as float32);
+    let scale = (1.0 / sqrt((mean + eps) as float)) as float32;
+    for (i in 0..n) {
+        d[i] = s[i] * scale * w[i];
+    }
+}
+
+## y = silu(y) * x.
+## y[i] = silu(y[i]) * x[i], where silu(v) = v / (1 + exp(-v)).
+pub func siluTimes(y: int, x: int, n: int): void {
+    let m = if (AVX2) { n - (n % 8) } else { 0 };
+    if (m > 0) {
+        siluTimesAvx2(y, x, m);
+    }
+    for (i in m..n) {
+        let v = f32At(y, i) as float;
+        setF32(y, i, (v / (1.0 + exp(0.0 - v))) as float32 * f32At(x, i));
+    }
+}
+
+@unsafe("x holds n float32 values")
+pub func softmax(x: int, n: int): void {
+    @unsafe("overlay") var v: buffer[float32, 4294967295] = x;
+    var top = v[0];
+    for (i in 1..n) {
+        if (v[i] > top) {
+            top = v[i];
+        }
+    }
+    let m = if (AVX2) { n - (n % 8) } else { 0 };
+    var sum = if (m > 0) { expSumAvx2(x, top, m) as float } else { 0.0 };
+    for (i in m..n) {
+        let e = exp((v[i] - top) as float);
+        v[i] = e as float32;
+        sum = sum + e;
+    }
+    let scale = (1.0 / sum) as float32;
+    for (i in 0..n) {
+        v[i] = v[i] * scale;
+    }
+}

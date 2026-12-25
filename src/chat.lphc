@@ -1,0 +1,87 @@
+@mode(host.native)
+
+# chat - the prompt formats of chat models. llama.cpp runs the Jinja template of the model file; this program recognizes
+# the common templates by the marks in them, as llama.cpp's llm_chat_detect_template does.
+
+pub const UNKNOWN: int = 0;
+pub const CHATML: int = 1;
+pub const LLAMA3: int = 2;
+pub const LLAMA2: int = 3;
+pub const ZEPHYR: int = 4;
+
+pub func detect(template0: string): int {
+    if (template0.contains("<|im_start|>")) {
+        return CHATML;
+    }
+    if (template0.contains("<|start_header_id|>")) {
+        return LLAMA3;
+    }
+    if (template0.contains("[INST]")) {
+        return LLAMA2;
+    }
+    if (template0.contains("<|user|>") and template0.contains("eos_token")) {
+        return ZEPHYR;
+    }
+    return UNKNOWN;
+}
+
+## A piece of a prompt. `control` marks the format's own text, where names of control tokens count; what a person typed is
+## never read as control tokens.
+pub struct Part {
+    pub var text: string;
+    pub var control: bool;
+}
+
+func mark(text: string): Part {
+    return Part(text = text, control = true);
+}
+
+func plain(text: string): Part {
+    return Part(text = text, control = false);
+}
+
+## One turn of a conversation up to where the model answers. `first` is its first turn, which has the system text.
+pub func turn(format: int, system: string, user: string, first: bool): list[Part] {
+    let hasSystem = first and not system.isEmpty();
+    var p: list[Part] = [];
+    if (format == CHATML) {
+        if (hasSystem) {
+            p.push(mark("<|im_start|>system\n"));
+            p.push(plain(system));
+            p.push(mark("<|im_end|>\n"));
+        }
+        p.push(mark(if (first) { "<|im_start|>user\n" } else { "\n<|im_start|>user\n" }));
+        p.push(plain(user));
+        p.push(mark("<|im_end|>\n<|im_start|>assistant\n"));
+    } else if (format == LLAMA3) {
+        if (hasSystem) {
+            p.push(mark("<|start_header_id|>system<|end_header_id|>\n\n"));
+            p.push(plain(system));
+            p.push(mark("<|eot_id|>"));
+        }
+        p.push(mark("<|start_header_id|>user<|end_header_id|>\n\n"));
+        p.push(plain(user));
+        p.push(mark("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"));
+    } else if (format == ZEPHYR) {
+        if (hasSystem) {
+            p.push(mark("<|system|>\n"));
+            p.push(plain(system));
+            p.push(mark("</s>\n"));
+        }
+        p.push(mark(if (first) { "<|user|>\n" } else { "\n<|user|>\n" }));
+        p.push(plain(user));
+        p.push(mark("</s>\n<|assistant|>\n"));
+    } else if (format == LLAMA2) {
+        p.push(mark(if (first) { "[INST] " } else { "<s>[INST] " }));
+        if (hasSystem) {
+            p.push(mark("<<SYS>>\n"));
+            p.push(plain(system));
+            p.push(mark("\n<</SYS>>\n\n"));
+        }
+        p.push(plain(user));
+        p.push(mark(" [/INST]"));
+    } else {
+        p.push(plain(user));
+    }
+    return p;
+}

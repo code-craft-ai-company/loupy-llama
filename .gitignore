@@ -1,0 +1,5 @@
+/loupy-llama
+/build/
+.loup-cache/
+.temp/
+*.gguf

@@ -1,0 +1,371 @@
+@mode(host.native)
+
+# gguf - the reader of GGUF model files (ggml/src/gguf.cpp).
+#
+# A model file is untrusted input. Every count, length and offset in it is checked against the size of the file before it
+# is used, so a broken file gives a GgufError and never an access outside the mapping.
+
+from mem import (MappedFile, mapFile, uintAt, textAt, bitsToF32, bitsToF64);
+from kernels import (kindName, rowBytes, blockSize);
+
+pub class GgufError : Exception {}
+
+const MAX_STRING: int = 1 << 30;
+const MAX_COUNT: int = 1 << 31;
+
+## A metadata value. An array keeps its place in the file, and is read when it is asked for.
+pub enum Value {
+    Int(v: int),
+    Float(v: float),
+    Bool(v: bool),
+    Text(v: string),
+    Array(kind: int, count: int, at: int),
+}
+
+pub struct Tensor {
+    pub var name: string;
+    pub var kind: int;
+    ## The length of a row, and the number of rows.
+    pub var cols: int;
+    pub var rows: int;
+    ## The address of the first value.
+    pub var data: int;
+}
+
+pub class Gguf {
+    pub let file: MappedFile;
+    pub var values: dict[string, Value] = {};
+    pub var tensors: dict[string, Tensor] = {};
+    pub var tensorCount: int = 0;
+    pub var version: int = 0;
+    var at: int = 0;
+
+    new(file: MappedFile) {
+        this.file = file;
+    }
+
+    # Checks that `n` bytes follow, and moves past them. The result is their offset.
+    modifier func skip(n: int): int {
+        if (n < 0 or n > this.file.size - this.at) {
+            throw GgufError(i"the file ends inside a value at byte {$ this.at $}");
+        }
+        let here = this.at;
+        this.at = here + n;
+        return here;
+    }
+
+    modifier func uint(width: int): int {
+        let o = this.skip(width);
+        return uintAt(this.file.address + o, width);
+    }
+
+    # A 64-bit count or length: a value above `limit` is refused.
+    modifier func count(limit: int, what: string): int {
+        let v = this.uint(8);
+        if (v < 0 or v > limit) {
+            throw GgufError(i"{$ what $} is out of range");
+        }
+        return v;
+    }
+
+    modifier func text(): string {
+        let n = this.count(MAX_STRING, "the length of a string");
+        let o = this.skip(n);
+        return textAt(this.file.address + o, n);
+    }
+
+    modifier func scalar(kind: int): Value {
+        return match kind {
+            0 => Value.Int(this.uint(1)),
+            1 => Value.Int(signed(this.uint(1), 8)),
+            2 => Value.Int(this.uint(2)),
+            3 => Value.Int(signed(this.uint(2), 16)),
+            4 => Value.Int(this.uint(4)),
+            5 => Value.Int(signed(this.uint(4), 32)),
+            6 => Value.Float(bitsToF32(this.uint(4)) as float),
+            7 => Value.Bool(this.uint(1) != 0),
+            8 => Value.Text(this.text()),
+            10 => Value.Int(this.uint(8)),
+            11 => Value.Int(this.uint(8)),
+            12 => Value.Float(bitsToF64(this.uint(8))),
+            _ => throwKind(kind),
+        };
+    }
+
+    modifier func value(): Value {
+        let kind = this.uint(4);
+        if (kind != 9) {
+            return this.scalar(kind);
+        }
+        let item = this.uint(4);
+        let n = this.count(MAX_COUNT, "the length of an array");
+        let start = this.at;
+        if (item == 8) {
+            for (i in 0..n) {
+                let len = this.count(MAX_STRING, "the length of a string");
+                this.skip(len);
+            }
+        } else {
+            let w = scalarWidth(item);
+            if (w == 0) {
+                throw GgufError(i"an array has the unknown type {$ item $}");
+            }
+            this.skip(n * w);
+        }
+        return Value.Array(item, n, start);
+    }
+
+    modifier func read(): void {
+        if (this.file.size < 24 or this.uint(4) != 0x46554747) {
+            throw GgufError("this is not a GGUF file");
+        }
+        this.version = this.uint(4);
+        if (this.version != 2 and this.version != 3) {
+            throw GgufError(i"GGUF version {$ this.version $} is not supported");
+        }
+        this.tensorCount = this.count(1 << 20, "the number of tensors");
+        let keys = this.count(1 << 20, "the number of metadata values");
+        for (k in 0..keys) {
+            let key = this.text();
+            let v = this.value();
+            this.values[key] = v;
+        }
+        var list0: list[Tensor] = [];
+        for (t in 0..this.tensorCount) {
+            let name = this.text();
+            let dims = this.uint(4);
+            if (dims < 1 or dims > 4) {
+                throw GgufError(i"tensor {$ name $} has {$ dims $} dimensions");
+            }
+            let cols = this.count(MAX_COUNT, "a dimension");
+            var rows = 1;
+            for (d in 1..dims) {
+                let n = this.count(MAX_COUNT, "a dimension");
+                if (n != 0 and rows > MAX_COUNT // n) {
+                    throw GgufError(i"tensor {$ name $} is too large");
+                }
+                rows = rows * n;
+            }
+            let kind = this.uint(4);
+            let offset = this.uint(8);
+            list0.push(Tensor(name = name, kind = kind, cols = cols, rows = rows, data = offset));
+        }
+        let align = this.int("general.alignment", 32);
+        if (align < 1 or align > 65536) {
+            throw GgufError("general.alignment is out of range");
+        }
+        let base = (this.at + align - 1) // align * align;
+        for (t in list0) {
+            if (t.cols % blockSize(t.kind) != 0) {
+                throw GgufError(i"tensor {$ t.name $}: a row of {$ t.cols $} values is not a whole number of blocks");
+            }
+            let width = rowBytes(t.kind, t.cols);
+            let room = this.file.size - base;
+            if (t.data < 0 or t.data > room or t.data % align != 0 or (width > 0 and t.rows > (room - t.data) // width)) {
+                throw GgufError(i"tensor {$ t.name $} is outside the file");
+            }
+            this.tensors[t.name] = Tensor(name = t.name, kind = t.kind, cols = t.cols, rows = t.rows,
+                data = this.file.address + base + t.data);
+        }
+    }
+
+    pub func has(key: string): bool {
+        return this.values.containsKey(key);
+    }
+
+    pub func int(key: string, fallback: int): int {
+        match this.values.get(key) {
+            Some(let v) => {
+                return match v {
+                    Value.Int(let n) => n,
+                    _ => throwType(key),
+                };
+            },
+            None => {
+                return fallback;
+            },
+        }
+    }
+
+    pub func needInt(key: string): int {
+        if (not this.has(key)) {
+            throw GgufError(i"the metadata has no {$ key $}");
+        }
+        return this.int(key, 0);
+    }
+
+    pub func float(key: string, fallback: float): float {
+        match this.values.get(key) {
+            Some(let v) => {
+                return match v {
+                    Value.Float(let n) => n,
+                    Value.Int(let n) => n as float,
+                    _ => fallback,
+                };
+            },
+            None => {
+                return fallback;
+            },
+        }
+    }
+
+    pub func bool(key: string, fallback: bool): bool {
+        match this.values.get(key) {
+            Some(let v) => {
+                return match v {
+                    Value.Bool(let b) => b,
+                    _ => fallback,
+                };
+            },
+            None => {
+                return fallback;
+            },
+        }
+    }
+
+    pub func string(key: string, fallback: string): string {
+        match this.values.get(key) {
+            Some(let v) => {
+                return match v {
+                    Value.Text(let s) => s,
+                    _ => fallback,
+                };
+            },
+            None => {
+                return fallback;
+            },
+        }
+    }
+
+    ## The strings of an array, none when the key is absent.
+    pub func strings(key: string): list[string] {
+        var out: list[string] = [];
+        match this.values.get(key) {
+            Some(let v) => {
+                match v {
+                    Value.Array(let kind, let n, let start) => {
+                        if (kind == 8) {
+                            var p = this.file.address + start;
+                            for (i in 0..n) {
+                                let len = uintAt(p, 8);
+                                out.push(textAt(p + 8, len));
+                                p = p + 8 + len;
+                            }
+                        }
+                    },
+                    _ => {
+                    },
+                }
+            },
+            None => {
+            },
+        }
+        return out;
+    }
+
+    ## The numbers of an array of int32 (or uint32) values.
+    pub func ints(key: string): list[int] {
+        var out: list[int] = [];
+        match this.values.get(key) {
+            Some(let v) => {
+                match v {
+                    Value.Array(let kind, let n, let start) => {
+                        if (kind == 4 or kind == 5) {
+                            for (i in 0..n) {
+                                let u = uintAt(this.file.address + start + 4 * i, 4);
+                                out.push(if (kind == 5) { signed(u, 32) } else { u });
+                            }
+                        }
+                    },
+                    _ => {
+                    },
+                }
+            },
+            None => {
+            },
+        }
+        return out;
+    }
+
+    ## The numbers of an array of float32 values.
+    pub func floats(key: string): list[float] {
+        var out: list[float] = [];
+        match this.values.get(key) {
+            Some(let v) => {
+                match v {
+                    Value.Array(let kind, let n, let start) => {
+                        if (kind == 6) {
+                            for (i in 0..n) {
+                                out.push(bitsToF32(uintAt(this.file.address + start + 4 * i, 4)) as float);
+                            }
+                        }
+                    },
+                    _ => {
+                    },
+                }
+            },
+            None => {
+            },
+        }
+        return out;
+    }
+
+    ## A tensor of `cols` by `rows` values, of a type this program can compute with.
+    pub func tensor(name: string, cols: int, rows: int): Tensor {
+        match this.tensors.get(name) {
+            Some(let t) => {
+                if (t.cols != cols or t.rows != rows) {
+                    throw GgufError(i"tensor {$ name $} is {$ t.cols $} x {$ t.rows $}, not {$ cols $} x {$ rows $}");
+                }
+                if (kindName(t.kind) == "") {
+                    throw GgufError(i"tensor {$ name $} has the type {$ t.kind $}; this program reads F32, F16, Q8_0, Q4_0, Q4_K and Q6_K");
+                }
+                return t;
+            },
+            None => {
+                throw GgufError(i"the model has no tensor {$ name $}");
+            },
+        }
+    }
+
+    pub func hasTensor(name: string): bool {
+        return this.tensors.containsKey(name);
+    }
+}
+
+func throwKind(kind: int): Value {
+    throw GgufError(i"a metadata value has the unknown type {$ kind $}");
+}
+
+func throwType(key: string): int {
+    throw GgufError(i"{$ key $} is not a whole number");
+}
+
+func signed(v: int, bits: int): int {
+    return if (v >= (1 << (bits - 1))) { v - (1 << bits) } else { v };
+}
+
+func scalarWidth(kind: int): int {
+    return match kind {
+        0 => 1,
+        1 => 1,
+        7 => 1,
+        2 => 2,
+        3 => 2,
+        4 => 4,
+        5 => 4,
+        6 => 4,
+        10 => 8,
+        11 => 8,
+        12 => 8,
+        _ => 0,
+    };
+}
+
+pub func openGguf(path: string): Gguf {
+    let g = Gguf(mapFile(path));
+    safe {
+        g.read();
+    }
+    return g;
+}

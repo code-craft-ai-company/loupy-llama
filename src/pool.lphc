@@ -1,0 +1,119 @@
+@mode(host.native)
+
+# pool - the threads that share the work of a tensor operation.
+#
+# The threads live as long as the program and meet at one block of plain memory, so no reference count is touched by two
+# threads. A job is a number and up to 16 integers (sizes and addresses). Its work is cut into `count` parts, and each
+# thread takes the next part until none is left; the parts must not write to the same memory. A part gives the same bytes
+# whichever thread computes it, so the results do not depend on the number of threads.
+#
+# Words of the block, each on a cache line of its own (64 bytes):
+#   0 generation   1 next part   2 threads that have finished   3 stop   8.. job, count, arguments
+
+from mem import (alloc, i64At, setI64, atomicAdd, spinHint);
+from jobs import (runPart);
+from system.time import (sleepNs);
+
+const GENERATION: int = 0;
+const NEXT: int = 64;
+const FINISHED: int = 128;
+const STOP: int = 192;
+const JOB: int = 512;
+
+# Turns of the wait loop before a thread sleeps between looks.
+const SPINS: int = 20000;
+
+pub class Pool {
+    pub let threads: int;
+    let block: int;
+    var workers: list[Thread] = [];
+
+    new(threads: int) {
+        this.threads = threads;
+        this.block = alloc(1024);
+    }
+
+    modifier func start(): void {
+        let block = this.block;
+        for (t in 1..this.threads) {
+            this.workers.push(Thread.spawn(func(): void {
+                worker(block);
+            }));
+        }
+    }
+
+    ## Runs parts 0 to count - 1 of a job on all threads, and returns when all are done.
+    pub func run(job: int, count: int, args: list[int]): void {
+        let b = this.block;
+        setI64(b + JOB, 0, job);
+        setI64(b + JOB, 1, count);
+        for (i in 0..args.len()) {
+            setI64(b + JOB, 2 + i, args[i]);
+        }
+        if (this.threads == 1 or count == 1) {
+            for (i in 0..count) {
+                runPart(job, i, b + JOB + 16);
+            }
+            return;
+        }
+        setI64(b + FINISHED, 0, 0);
+        setI64(b + NEXT, 0, 0);
+        atomicAdd(b + GENERATION, 1);
+        takeParts(b);
+        while (atomicAdd(b + FINISHED, 0) < this.threads - 1) {
+            spinHint();
+        }
+    }
+
+    ## Ends the threads.
+    pub modifier func stop(): void {
+        setI64(this.block + STOP, 0, 1);
+        atomicAdd(this.block + GENERATION, 1);
+        for (w in this.workers) {
+            w.join();
+        }
+        this.workers = [];
+    }
+}
+
+func takeParts(b: int): void {
+    let job = i64At(b + JOB, 0);
+    let count = i64At(b + JOB, 1);
+    while (true) {
+        let i = atomicAdd(b + NEXT, 1);
+        if (i >= count) {
+            return;
+        }
+        runPart(job, i, b + JOB + 16);
+    }
+}
+
+func worker(b: int): void {
+    var seen = 0;
+    while (true) {
+        var turns = 0;
+        while (i64At(b + GENERATION, 0) == seen) {
+            turns = turns + 1;
+            if (turns < SPINS) {
+                spinHint();
+            } else {
+                sleepNs(50000);
+            }
+        }
+        # Every thread reports before the next job starts, so a generation is never missed.
+        seen = atomicAdd(b + GENERATION, 0);
+        if (i64At(b + STOP, 0) != 0) {
+            return;
+        }
+        takeParts(b);
+        atomicAdd(b + FINISHED, 1);
+    }
+}
+
+pub func startPool(threads: int): Pool {
+    let p = Pool(threads);
+    safe {
+        p.start();
+    }
+    return p;
+}

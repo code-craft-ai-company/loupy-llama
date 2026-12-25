@@ -1,0 +1,37 @@
+@mode(host.native)
+
+# vocab_test - checks the tokenizer against llama.cpp's own test data: for models/ggml-vocab-X.gguf the texts of
+# ggml-vocab-X.gguf.inp and their tokens in ggml-vocab-X.gguf.out.
+#
+#   vocab_test MODEL.gguf...
+
+from gguf import (openGguf);
+from vocab import (loadVocab);
+
+func joined(tokens: list[int]): string {
+    var parts: list[string] = [];
+    for (t in tokens) {
+        parts.push(i"{$ t $}");
+    }
+    return parts.join(" ");
+}
+
+func main(): int {
+    var bad = 0;
+    for (path in runtime.args()) {
+        let vocab = loadVocab(openGguf(path));
+        let texts = readText(path + ".inp").split("\n__ggml_vocab_test__\n");
+        let wanted = readText(path + ".out").split("\n");
+        var wrong = 0;
+        for (i in 0..texts.len()) {
+            let got = joined(vocab.encode(texts[i], false, false));
+            if (got != wanted[i].trim()) {
+                wrong = wrong + 1;
+                println(i"text {$ i $}: {$ got $}, not {$ wanted[i].trim() $}");
+            }
+        }
+        println(i"{$ path $}: {$ texts.len() - wrong $} of {$ texts.len() $} texts ok");
+        bad = bad + wrong;
+    }
+    return if (bad > 0) { 1 } else { 0 };
+}

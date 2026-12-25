@@ -1,0 +1,392 @@
+@mode(host.native)
+
+# loupy-llama - runs a Llama model from a GGUF file.
+
+from system.time import (monotonicNs, realtimeNs);
+from mem import (writeFd, writeMemory, readLine);
+from gguf import (Gguf, Tensor, GgufError, openGguf);
+from kernels import (kindName);
+from cpu import (AVX2);
+from vocab import (Vocab, loadVocab);
+from pool import (Pool, startPool);
+from model import (Model, ContextFull);
+from sampler import (Sampler, SamplerOptions, best);
+from chat import (Part, detect, turn, UNKNOWN);
+
+let USAGE: list[string] = [
+    "usage: loupy-llama -m MODEL.gguf [options]",
+    "",
+    "  -m, --model FILE        the model (GGUF, architecture 'llama', types F32, F16, Q8_0, Q4_0, Q4_K, Q6_K)",
+    "  -p, --prompt TEXT       the text to continue",
+    "  -f, --file FILE         read the prompt from a file",
+    "  -n, --predict N         tokens to generate, -1 for no limit (default 128)",
+    "  -c, --ctx-size N        tokens of context (default: the model's, at most 4096)",
+    "  -b, --batch-size N      tokens of the prompt computed at once (default 64)",
+    "  -t, --threads N         threads (default: the number of processors)",
+    "      --temp X            temperature, 0 for the best token each time (default 0.8)",
+    "      --top-k N           draw from the N best tokens, 0 for all (default 40)",
+    "      --top-p X           draw from the best tokens with this probability in sum (default 0.95)",
+    "      --min-p X           drop tokens below this share of the best one's probability (default 0.05)",
+    "      --repeat-penalty X  penalty for tokens of the last 64 (default 1.0, none)",
+    "  -s, --seed N            seed of the random numbers (default: the time)",
+    "      --chat              put the prompt into the model's chat format",
+    "  -i, --interactive       a conversation; reads a line for each turn, ends at the end of the input",
+    "      --system TEXT       system text for --chat and --interactive",
+    "      --special           print control tokens, and read their names in the prompt as control tokens",
+    "      --ignore-eos        go on after the end token",
+    "      --info              describe the model and stop",
+    "      --tokenize          print the tokens of the prompt and stop",
+    "      --logits FILE       write the logits after the prompt (float32) to a file and stop",
+    "  -h, --help              this text",
+];
+
+class UsageError : Exception {}
+
+struct Options {
+    pub var model: string;
+    pub var prompt: string;
+    pub var predict: int;
+    pub var context: int;
+    pub var batch: int;
+    pub var threads: int;
+    pub var chat: bool;
+    pub var interactive: bool;
+    pub var system: string;
+    pub var special: bool;
+    pub var ignoreEos: bool;
+    pub var action: string;
+    pub var logits: string;
+    pub var sampler: SamplerOptions;
+}
+
+# Whether the text is digits, with a minus sign or one point where `minus` or `point` allows it.
+func isNumber(text: string, minus: bool, point: bool): bool {
+    var digits = 0;
+    var points = 0;
+    for (i in 0..text.byteLength()) {
+        let c = text.byteAt(i);
+        if (c >= 48 and c <= 57) {
+            digits = digits + 1;
+        } else if (c == 46 and point) {
+            points = points + 1;
+        } else if (not (c == 45 and minus and i == 0)) {
+            return false;
+        }
+    }
+    return digits > 0 and digits < 19 and points < 2;
+}
+
+func intOf(name: string, text: string, low: int, high: int): int {
+    if (not isNumber(text, true, false)) {
+        throw UsageError(i"{$ name $} needs a whole number, not '{$ text $}'");
+    }
+    let v = text.toInt();
+    if (v < low or v > high) {
+        throw UsageError(i"{$ name $} must be from {$ low $} to {$ high $}");
+    }
+    return v;
+}
+
+func floatOf(name: string, text: string): float {
+    if (not isNumber(text, false, true)) {
+        throw UsageError(i"{$ name $} needs a number of 0 or more, not '{$ text $}'");
+    }
+    return text.toFloat();
+}
+
+func parseOptions(argv: list[string]): Options {
+    let cpus = Thread.hardwareConcurrency();
+    var o = Options(model = "", prompt = "", predict = 128, context = 0, batch = 64,
+        threads = if (cpus < 1) { 1 } else if (cpus > 64) { 64 } else { cpus }, chat = false, interactive = false,
+        system = "", special = false, ignoreEos = false, action = "generate", logits = "",
+        sampler = SamplerOptions(temperature = 0.8, topK = 40, topP = 0.95, minP = 0.05, repeatPenalty = 1.0,
+            repeatLast = 64, seed = (realtimeNs() // 1000) % 4294967296));
+    var i = 0;
+    while (i < argv.len()) {
+        let a = argv[i];
+        i = i + 1;
+        # Options without a value
+        if (a == "--chat") {
+            o.chat = true;
+            continue;
+        }
+        if (a == "-i" or a == "--interactive") {
+            o.interactive = true;
+            continue;
+        }
+        if (a == "--special") {
+            o.special = true;
+            continue;
+        }
+        if (a == "--ignore-eos") {
+            o.ignoreEos = true;
+            continue;
+        }
+        if (a == "--info" or a == "--tokenize") {
+            o.action = a.slice(2);
+            continue;
+        }
+        if (a == "-h" or a == "--help") {
+            o.action = "help";
+            continue;
+        }
+        let known = ["-m", "--model", "-p", "--prompt", "-f", "--file", "-n", "--predict", "-c", "--ctx-size", "-b",
+            "--batch-size", "-t", "--threads", "--temp", "--top-k", "--top-p", "--min-p", "--repeat-penalty", "-s",
+            "--seed", "--system", "--logits"];
+        if (not known.contains(a)) {
+            throw UsageError(i"unknown option {$ a $}");
+        }
+        if (i >= argv.len()) {
+            throw UsageError(i"{$ a $} needs a value");
+        }
+        let v = argv[i];
+        i = i + 1;
+        if (a == "-m" or a == "--model") {
+            o.model = v;
+        } else if (a == "-p" or a == "--prompt") {
+            o.prompt = v;
+        } else if (a == "-f" or a == "--file") {
+            o.prompt = readText(v);
+        } else if (a == "-n" or a == "--predict") {
+            o.predict = intOf(a, v, -1, 1 << 30);
+        } else if (a == "-c" or a == "--ctx-size") {
+            o.context = intOf(a, v, 0, 1 << 24);
+        } else if (a == "-b" or a == "--batch-size") {
+            o.batch = intOf(a, v, 1, 4096);
+        } else if (a == "-t" or a == "--threads") {
+            o.threads = intOf(a, v, 1, 256);
+        } else if (a == "--temp") {
+            o.sampler.temperature = floatOf(a, v);
+        } else if (a == "--top-k") {
+            o.sampler.topK = intOf(a, v, 0, 1 << 30);
+        } else if (a == "--top-p") {
+            o.sampler.topP = floatOf(a, v);
+        } else if (a == "--min-p") {
+            o.sampler.minP = floatOf(a, v);
+        } else if (a == "--repeat-penalty") {
+            o.sampler.repeatPenalty = floatOf(a, v);
+            if (o.sampler.repeatPenalty == 0.0) {
+                throw UsageError("--repeat-penalty must be above 0");
+            }
+        } else if (a == "-s" or a == "--seed") {
+            o.sampler.seed = intOf(a, v, 0, 1 << 62);
+        } else if (a == "--system") {
+            o.system = v;
+        } else {
+            o.logits = v;
+            o.action = "logits";
+        }
+    }
+    if (o.model.isEmpty() and o.action != "help") {
+        throw UsageError("no model; give one with -m");
+    }
+    return o;
+}
+
+func millis(ns: int): string {
+    return ((ns // 10000) as float / 100.0).to_string() + " ms";
+}
+
+func rate(tokens: int, ns: int): string {
+    let perSecond = tokens as float * 1000000000.0 / ((if (ns > 0) { ns } else { 1 }) as float);
+    return ((perSecond * 100.0) as int as float / 100.0).to_string() + " tokens/s";
+}
+
+func encodeParts(vocab: Vocab, parts: list[Part], first: bool, special: bool): list[int] {
+    var out: list[int] = [];
+    if (first and vocab.addBos and vocab.bos >= 0) {
+        out.push(vocab.bos);
+    }
+    for (p in parts) {
+        for (t in vocab.encode(p.text, false, p.control or special)) {
+            out.push(t);
+        }
+    }
+    return out;
+}
+
+func info(g: Gguf, vocab: Vocab, model: Model): void {
+    println("name: " + g.string("general.name", "(none)"));
+    println(i"GGUF version {$ g.version $}, {$ g.tensorCount $} tensors, {$ g.file.size $} bytes");
+    println(i"layers {$ model.layerCount $}, width {$ model.width $}, heads {$ model.heads $} ({$ model.kvHeads $} for keys and values), feed-forward {$ model.ffn $}");
+    println(i"vocabulary {$ vocab.size() $} ({$ if (vocab.isBpe) { "byte pairs" } else { "SentencePiece" } $}), trained for a context of {$ model.trainedContext $}");
+    var counts: dict[string, int] = {};
+    for (name in g.tensors.keys()) {
+        let t: Tensor = g.tensors[name];
+        let k = kindName(t.kind);
+        counts[k] = (counts.get(k) ?? 0) + 1;
+    }
+    for (k in counts.keys()) {
+        println(i"type {$ k $}: {$ counts[k] $} tensors");
+    }
+    println(i"context {$ model.context $}, cache {$ model.cacheBytes() // 1048576 $} MiB, kernels {$ if (AVX2) { "AVX2" } else { "portable" } $}");
+}
+
+# What a run has measured.
+class Timing {
+    pub var promptTokens: int = 0;
+    pub var promptNs: int = 0;
+    pub var newTokens: int = 0;
+    pub var newNs: int = 0;
+}
+
+# Continues the text until an end token, the limit or a full context. The result is the reason.
+safe func generate(o: Options, vocab: Vocab, edits model: Model, edits sampler: Sampler, prompt: list[int],
+        edits timing: Timing): string {
+    for (t in prompt) {
+        sampler.accept(t);
+    }
+    var start = monotonicNs();
+    var logits = model.eval(prompt);
+    timing.promptNs = timing.promptNs + monotonicNs() - start;
+    timing.promptTokens = timing.promptTokens + prompt.len();
+    var made = 0;
+    start = monotonicNs();
+    var reason = "limit";
+    while (o.predict < 0 or made < o.predict) {
+        let token = sampler.pick(logits, model.vocabSize);
+        if (vocab.isEnd(token) and not o.ignoreEos) {
+            reason = "end";
+            break;
+        }
+        sampler.accept(token);
+        writeFd(1, vocab.decode(token, o.special));
+        made = made + 1;
+        if (o.predict >= 0 and made >= o.predict) {
+            break;
+        }
+        if (model.used >= model.context) {
+            reason = "context";
+            break;
+        }
+        logits = model.eval([token]);
+        timing.newTokens = timing.newTokens + 1;
+    }
+    timing.newNs = timing.newNs + monotonicNs() - start;
+    return reason;
+}
+
+safe func converse(o: Options, vocab: Vocab, edits model: Model, edits sampler: Sampler, format: int,
+        edits timing: Timing): void {
+    var first = true;
+    while (true) {
+        writeFd(2, [62, 32]);
+        match readLine() {
+            Some(let line) => {
+                if (line.trim().isEmpty()) {
+                    continue;
+                }
+                let tokens = encodeParts(vocab, turn(format, o.system, line, first), first, false);
+                first = false;
+                if (tokens.len() > model.context - model.used) {
+                    printErr("The context is full; the conversation ends here.");
+                    return;
+                }
+                let reason = generate(o, vocab, edits: model, edits: sampler, tokens, edits: timing);
+                println("");
+                if (reason == "context") {
+                    printErr("The context is full; the conversation ends here.");
+                    return;
+                }
+                # The model's end token belongs to the conversation; the format of the next turn starts after it.
+                if (model.used < model.context and vocab.eos >= 0) {
+                    model.eval([vocab.eos]);
+                }
+            },
+            None => {
+                return;
+            },
+        }
+    }
+}
+
+safe func run(o: Options): int {
+    let begin = monotonicNs();
+    let g = openGguf(o.model);
+    let vocab = loadVocab(g);
+    if (o.action == "tokenize") {
+        for (t in vocab.encode(o.prompt, true, o.special)) {
+            println(t);
+        }
+        return 0;
+    }
+    let pool = startPool(o.threads);
+    var model = Model(g, pool, o.context, o.batch);
+    if (vocab.size() != model.vocabSize) {
+        throw GgufError(i"the vocabulary has {$ vocab.size() $} tokens and the embedding {$ model.vocabSize $}");
+    }
+    if (o.action == "info") {
+        info(g, vocab, model);
+        pool.stop();
+        return 0;
+    }
+    let loaded = monotonicNs() - begin;
+    let format = detect(g.string("tokenizer.chat_template", ""));
+    if ((o.chat or o.interactive) and format == UNKNOWN) {
+        printErr("warning: the model's chat format is not one that this program knows; the text is used as it is");
+    }
+    var sampler = Sampler(o.sampler);
+    var timing = Timing();
+    if (o.interactive) {
+        converse(o, vocab, edits: model, edits: sampler, format, edits: timing);
+    } else {
+        let tokens = if (o.chat) {
+            encodeParts(vocab, turn(format, o.system, o.prompt, true), true, o.special)
+        } else {
+            vocab.encode(o.prompt, true, o.special)
+        };
+        if (tokens.len() == 0) {
+            throw UsageError("the prompt has no tokens; give a text with -p");
+        }
+        if (tokens.len() > model.context) {
+            throw UsageError(i"the prompt has {$ tokens.len() $} tokens and the context {$ model.context $}; raise -c");
+        }
+        if (o.action == "logits") {
+            let p = model.eval(tokens);
+            writeLogits(o.logits, p, model.vocabSize);
+            pool.stop();
+            return 0;
+        }
+        if (not o.chat) {
+            print(o.prompt);
+        }
+        let reason = generate(o, vocab, edits: model, edits: sampler, tokens, edits: timing);
+        println("");
+        if (reason == "context") {
+            printErr("The context is full.");
+        }
+    }
+    pool.stop();
+    printErr("");
+    printErr(i"load   {$ millis(loaded) $}");
+    printErr(i"prompt {$ millis(timing.promptNs) $}, {$ timing.promptTokens $} tokens, {$ rate(timing.promptTokens, timing.promptNs) $}");
+    printErr(i"output {$ millis(timing.newNs) $}, {$ timing.newTokens $} tokens, {$ rate(timing.newTokens, timing.newNs) $}");
+    return 0;
+}
+
+@symbol("creat") extern native "c" func cCreat(path: string, mode: int32): int32;
+
+func writeLogits(path: string, p: int, n: int): void {
+    let fd = cCreat(path, 420 as int32) as int;
+    if (fd < 0 or not writeMemory(fd, p, 4 * n)) {
+        throw IoError(i"cannot write {$ path $}");
+    }
+}
+
+safe func main(): int {
+    try {
+        let o = parseOptions(runtime.args());
+        if (o.action == "help") {
+            println(USAGE.join("\n"));
+            return 0;
+        }
+        return run(o);
+    } catch (UsageError as e) {
+        printErr("loupy-llama: " + e.message);
+        printErr("loupy-llama --help lists the options");
+        return 2;
+    } catch (Exception as e) {
+        printErr("loupy-llama: " + e.message);
+        return 1;
+    }
+}

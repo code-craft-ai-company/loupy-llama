@@ -1,0 +1,249 @@
+@mode(host.native)
+
+# unicode - code point classes, and the splitters that cut a text into words before byte pair encoding (src/unicode.cpp).
+
+from unicode_data import (RANGES);
+
+pub const LETTER: int = 1;
+pub const NUMBER: int = 2;
+pub const SPACE: int = 3;
+pub const OTHER: int = 4;
+# Outside the text.
+const NONE: int = 0;
+
+func hexValue(c: int): int {
+    if (c >= 48 and c <= 57) {
+        return c - 48;
+    }
+    if (c >= 97 and c <= 102) {
+        return c - 87;
+    }
+    return -1;
+}
+
+## The classes of all code points.
+pub class Classes {
+    var first: list[int] = [];
+    var kind: list[int] = [];
+
+    modifier func load(): void {
+        for (line in RANGES) {
+            var v = 0;
+            for (i in 0..line.byteLength()) {
+                let c = line.byteAt(i);
+                let h = hexValue(c);
+                if (h >= 0) {
+                    v = v * 16 + h;
+                } else if (c != 32) {
+                    this.first.push(v);
+                    this.kind.push(match c {
+                        76 => LETTER,
+                        78 => NUMBER,
+                        83 => SPACE,
+                        _ => OTHER,
+                    });
+                    v = 0;
+                }
+            }
+        }
+    }
+
+    pub func of(cpt: int): int {
+        var lo = 0;
+        var hi = this.first.len();
+        while (hi - lo > 1) {
+            let mid = (lo + hi) // 2;
+            if (this.first[mid] <= cpt) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return this.kind[lo];
+    }
+}
+
+pub func loadClasses(): Classes {
+    let c = Classes();
+    safe {
+        c.load();
+    }
+    return c;
+}
+
+# A text to split: its code points and their classes. Outside the text the code point is -1 and the class NONE.
+class Source {
+    pub let cpts: list[int];
+    pub let kinds: list[int];
+    pub let n: int;
+
+    new(cpts: list[int], classes: Classes) {
+        this.cpts = cpts;
+        this.n = cpts.len();
+        var k: list[int] = [];
+        for (c in cpts) {
+            k.push(classes.of(c));
+        }
+        this.kinds = k;
+    }
+
+    func cpt(i: int): int {
+        return if (i >= 0 and i < this.n) { this.cpts[i] } else { -1 };
+    }
+
+    func kind(i: int): int {
+        return if (i >= 0 and i < this.n) { this.kinds[i] } else { NONE };
+    }
+
+    # The length of 's 't 'm 'd 're 've 'll at `i`, 0 for none.
+    func contraction(i: int, fold: bool): int {
+        if (this.cpt(i) != 39) {
+            return 0;
+        }
+        let a = folded(this.cpt(i + 1), fold);
+        if (a == 115 or a == 116 or a == 109 or a == 100) {
+            return 2;
+        }
+        let b = folded(this.cpt(i + 2), fold);
+        if ((a == 114 and b == 101) or (a == 118 and b == 101) or (a == 108 and b == 108)) {
+            return 3;
+        }
+        return 0;
+    }
+
+    # The end of the white space at `i`: \s+(?!\S)|\s+
+    func spaceEnd(i: int): int {
+        var e = i;
+        while (this.kind(e) == SPACE) {
+            e = e + 1;
+        }
+        return if (e - i > 1 and e < this.n) { e - 1 } else { e };
+    }
+}
+
+# For (?i:...): U+017F, the long s, folds to s.
+func folded(c: int, fold: bool): int {
+    if (not fold) {
+        return c;
+    }
+    if (c == 0x17F) {
+        return 115;
+    }
+    return if (c >= 65 and c <= 90) { c + 32 } else { c };
+}
+
+## The ends of the words of `cpts` by the GPT-2 pattern:
+## 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+pub func splitGpt2(cpts: list[int], classes: Classes): list[int] {
+    let s = Source(cpts, classes);
+    var ends: list[int] = [];
+    var i = 0;
+    while (i < s.n) {
+        let short = s.contraction(i, false);
+        if (short > 0) {
+            i = i + short;
+            ends.push(i);
+            continue;
+        }
+        let lead = if (s.cpt(i) == 32) { 1 } else { 0 };
+        let k = s.kind(i + lead);
+        if (k == LETTER or k == NUMBER or k == OTHER) {
+            i = i + lead;
+            while (s.kind(i) == k) {
+                i = i + 1;
+            }
+        } else {
+            i = s.spaceEnd(i);
+        }
+        ends.push(i);
+    }
+    return ends;
+}
+
+## The ends of the words by the Llama 3 pattern, with at most `digits` numbers in a word (3 for Llama 3, 1 for Qwen 2):
+## (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+pub func splitLlama3(cpts: list[int], classes: Classes, digits: int): list[int] {
+    let s = Source(cpts, classes);
+    var ends: list[int] = [];
+    var i = 0;
+    while (i < s.n) {
+        let short = s.contraction(i, true);
+        if (short > 0) {
+            i = i + short;
+            ends.push(i);
+            continue;
+        }
+        let c = s.cpt(i);
+        let k = s.kind(i);
+        if (c != 13 and c != 10 and k != NUMBER and (k == LETTER or s.kind(i + 1) == LETTER)) {
+            i = i + 1;
+            while (s.kind(i) == LETTER) {
+                i = i + 1;
+            }
+            ends.push(i);
+            continue;
+        }
+        if (k == NUMBER) {
+            var n = 0;
+            while (n < digits and s.kind(i) == NUMBER) {
+                i = i + 1;
+                n = n + 1;
+            }
+            ends.push(i);
+            continue;
+        }
+        let lead = if (c == 32) { 1 } else { 0 };
+        if (s.kind(i + lead) == OTHER) {
+            i = i + lead;
+            while (s.kind(i) == OTHER) {
+                i = i + 1;
+            }
+            while (s.cpt(i) == 13 or s.cpt(i) == 10) {
+                i = i + 1;
+            }
+            ends.push(i);
+            continue;
+        }
+        # \s*[\r\n]+ : up to the last line end of the white space
+        var line = 0;
+        var e = i;
+        while (s.kind(e) == SPACE) {
+            if (s.cpt(e) == 13 or s.cpt(e) == 10) {
+                line = e + 1;
+            }
+            e = e + 1;
+        }
+        i = if (line > 0) { line } else { s.spaceEnd(i) };
+        ends.push(i);
+    }
+    return ends;
+}
+
+## Cuts the words again so that each number stands alone: \p{N}
+pub func splitDigits(cpts: list[int], classes: Classes): list[int] {
+    var ends: list[int] = [];
+    for (i in 0..cpts.len()) {
+        let number = classes.of(cpts[i]) == NUMBER;
+        if (number and i > 0 and (ends.len() == 0 or ends[ends.len() - 1] != i)) {
+            ends.push(i);
+        }
+        if (number or i == cpts.len() - 1) {
+            ends.push(i + 1);
+        }
+    }
+    return ends;
+}
+
+## The UTF-8 bytes of a code point.
+pub func utf8Of(c: int): list[int] {
+    if (c < 0x80) {
+        return [c];
+    }
+    if (c < 0x800) {
+        return [0xC0 | (c >> 6), 0x80 | (c & 63)];
+    }
+    if (c < 0x10000) {
+        return [0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)];
+    }
+    return [0xF0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63)];
+}

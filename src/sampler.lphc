@@ -1,0 +1,188 @@
+@mode(host.native)
+
+# sampler - picks the next token from the logits (src/llama-sampler.cpp). The chain is the usual one of llama.cpp:
+# repetition penalty, top-k, top-p, min-p, temperature, then a draw. A temperature of 0 takes the best token.
+#
+# The random numbers are SplitMix64, not the Mersenne Twister of the C++ program, so a seed gives other text there.
+
+from core.math import (exp);
+from mem import (f32At, setF32);
+
+pub struct SamplerOptions {
+    pub var temperature: float;
+    pub var topK: int;
+    pub var topP: float;
+    pub var minP: float;
+    pub var repeatPenalty: float;
+    pub var repeatLast: int;
+    pub var seed: int;
+}
+
+struct Choice {
+    pub var token: int;
+    pub var logit: float;
+    pub var p: float;
+}
+
+func higher(a: Choice, b: Choice): bool {
+    return a.logit > b.logit or (a.logit == b.logit and a.token < b.token);
+}
+
+pub class Sampler {
+    let options: SamplerOptions;
+    var state: wrapping uint64;
+    var history: list[int] = [];
+
+    new(options: SamplerOptions) {
+        this.options = options;
+        this.state = options.seed as wrapping uint64;
+    }
+
+    ## A number in [0, 1).
+    pub modifier func random(): float {
+        this.state = this.state + (0x9E3779B97F4A7C15 as wrapping uint64);
+        var z = this.state;
+        z = (z ^ (z >> 30)) * (0xBF58476D1CE4E5B9 as wrapping uint64);
+        z = (z ^ (z >> 27)) * (0x94D049BB133111EB as wrapping uint64);
+        z = z ^ (z >> 31);
+        return ((z >> 11) as int) as float / 9007199254740992.0;
+    }
+
+    ## Notes a token of the text, for the repetition penalty.
+    pub modifier func accept(token: int): void {
+        this.history.push(token);
+    }
+
+    ## Picks a token from `n` logits. The penalty is written into them.
+    pub modifier func pick(logits: int, n: int): int {
+        this.penalize(logits, n);
+        if (this.options.temperature <= 0.0) {
+            return best(logits, n);
+        }
+        var top = this.topK(logits, n);
+        softmaxOf(edits: top);
+        if (this.options.topP < 1.0) {
+            var sum = 0.0;
+            var keep = top.len();
+            for (i in 0..top.len()) {
+                sum = sum + top[i].p;
+                if (sum >= this.options.topP) {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            top = top.slice(0, keep);
+        }
+        if (this.options.minP > 0.0) {
+            var keep = 1;
+            while (keep < top.len() and top[keep].p >= this.options.minP * top[0].p) {
+                keep = keep + 1;
+            }
+            top = top.slice(0, keep);
+        }
+        for (i in 0..top.len()) {
+            top[i] = Choice(token = top[i].token, logit = top[i].logit / this.options.temperature, p = 0.0);
+        }
+        softmaxOf(edits: top);
+        var r = this.random();
+        for (c in top) {
+            r = r - c.p;
+            if (r < 0.0) {
+                return c.token;
+            }
+        }
+        return top[top.len() - 1].token;
+    }
+
+    func penalize(logits: int, n: int): void {
+        let penalty = this.options.repeatPenalty;
+        if (penalty == 1.0) {
+            return;
+        }
+        let from0 = this.history.len() - this.options.repeatLast;
+        var seen: dict[int, bool] = {};
+        for (i in (if (from0 > 0) { from0 } else { 0 })..this.history.len()) {
+            let t = this.history[i];
+            if (t >= 0 and t < n and not seen.containsKey(t)) {
+                seen[t] = true;
+                let v = f32At(logits, t) as float;
+                setF32(logits, t, (if (v <= 0.0) { v * penalty } else { v / penalty }) as float32);
+            }
+        }
+    }
+
+    # The best k tokens, best first. A heap with the worst of them on top.
+    func topK(logits: int, n: int): list[Choice] {
+        let k = if (this.options.topK <= 0 or this.options.topK > n) { n } else { this.options.topK };
+        var heap: list[Choice] = [];
+        for (t in 0..n) {
+            let c = Choice(token = t, logit = f32At(logits, t) as float, p = 0.0);
+            if (heap.len() < k) {
+                heap.push(c);
+                var i = heap.len() - 1;
+                while (i > 0 and higher(heap[(i - 1) // 2], c)) {
+                    heap[i] = heap[(i - 1) // 2];
+                    i = (i - 1) // 2;
+                }
+                heap[i] = c;
+            } else if (higher(c, heap[0])) {
+                sink(edits: heap, c, k);
+            }
+        }
+        var m = heap.len();
+        while (m > 1) {
+            let worst = heap[0];
+            m = m - 1;
+            let c = heap[m];
+            sink(edits: heap, c, m);
+            heap[m] = worst;
+        }
+        return heap;
+    }
+}
+
+# Puts `c` in the place of the top of a heap of `n`.
+func sink(edits heap: list[Choice], c: Choice, n: int): void {
+    var i = 0;
+    while (true) {
+        var d = 2 * i + 1;
+        if (d >= n) {
+            break;
+        }
+        if (d + 1 < n and higher(heap[d], heap[d + 1])) {
+            d = d + 1;
+        }
+        if (not higher(c, heap[d])) {
+            break;
+        }
+        heap[i] = heap[d];
+        i = d;
+    }
+    heap[i] = c;
+}
+
+func softmaxOf(edits c: list[Choice]): void {
+    let top = c[0].logit;
+    var sum = 0.0;
+    for (i in 0..c.len()) {
+        let e = exp(c[i].logit - top);
+        c[i] = Choice(token = c[i].token, logit = c[i].logit, p = e);
+        sum = sum + e;
+    }
+    for (i in 0..c.len()) {
+        c[i] = Choice(token = c[i].token, logit = c[i].logit, p = c[i].p / sum);
+    }
+}
+
+pub func best(logits: int, n: int): int {
+    var at = 0;
+    var top = f32At(logits, 0);
+    for (i in 1..n) {
+        let v = f32At(logits, i);
+        if (v > top) {
+            top = v;
+            at = i;
+        }
+    }
+    return at;
+}

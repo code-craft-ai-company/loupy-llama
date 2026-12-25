@@ -1,0 +1,239 @@
+@mode(host.native)
+
+# mem - raw memory, files and atomics. Every address in the program is an `int` that comes from here.
+#
+# Nothing in this module checks bounds. gguf.lphc checks every offset that a model file gives before it is used.
+
+@symbol("calloc") extern native "c" func cCalloc(count: int, size: int): int;
+@symbol("free") extern native "c" func cFree(p: int): void;
+@symbol("memcpy") extern native "c" func cMemcpy(dst: int, src: int, n: int): int;
+@symbol("memset") extern native "c" func cMemset(dst: int, v: int32, n: int): int;
+@symbol("strncpy") extern native "c" func cStrncpy(dst: int, src: int, n: int): string;
+@symbol("open") extern native "c" func cOpen(path: string, flags: int32): int32;
+@symbol("close") extern native "c" func cClose(fd: int32): int32;
+@symbol("lseek") extern native "c" func cLseek(fd: int32, off: int, whence: int32): int;
+@symbol("mmap") extern native "c" func cMmap(a: int, n: int, prot: int32, flags: int32, fd: int32, off: int): int;
+@symbol("munmap") extern native "c" func cMunmap(a: int, n: int): int32;
+@symbol("read") extern native "c" func cRead(fd: int32, p: int, n: int): int;
+@symbol("write") extern native "c" func cWrite(fd: int32, p: int, n: int): int;
+
+class MemoryError : Exception {}
+
+## Zeroed memory for `n` bytes, aligned to 64 bytes. It is never freed: the buffers of a model live as long as the program.
+pub func alloc(n: int): int {
+    let p = cCalloc(1, n + 64);
+    if (p == 0) {
+        throw MemoryError(i"cannot allocate {$ n $} bytes");
+    }
+    return (p + 63) - ((p + 63) % 64);
+}
+
+pub func copyBytes(dst: int, src: int, n: int): void {
+    cMemcpy(dst, src, n);
+}
+
+pub func zeroBytes(dst: int, n: int): void {
+    cMemset(dst, 0 as int32, n);
+}
+
+@unsafe("the caller holds the memory at a")
+pub func u8At(a: int, i: int): int {
+    @unsafe("overlay: the caller holds the memory at a") let b: buffer[uint8, 4294967295] = a;
+    return b[i] as int;
+}
+
+@unsafe("the caller holds the memory at a")
+pub func setU8(a: int, i: int, v: int): void {
+    @unsafe("overlay: the caller holds the memory at a") var b: buffer[uint8, 4294967295] = a;
+    b[i] = v as uint8;
+}
+
+## The little-endian unsigned value of `width` bytes at `a`, which needs no alignment.
+pub func uintAt(a: int, width: int): int {
+    var v = 0;
+    for (i in 0..width) {
+        v = v | (u8At(a, i) << (8 * i));
+    }
+    return v;
+}
+
+@unsafe("the caller holds the memory at a")
+pub func f32At(a: int, i: int): float32 {
+    @unsafe("overlay: the caller holds the memory at a") let b: buffer[float32, 4294967295] = a;
+    return b[i];
+}
+
+@unsafe("the caller holds the memory at a")
+pub func setF32(a: int, i: int, v: float32): void {
+    @unsafe("overlay: the caller holds the memory at a") var b: buffer[float32, 4294967295] = a;
+    b[i] = v;
+}
+
+@unsafe("the caller holds the memory at a")
+pub func i64At(a: int, i: int): int {
+    return Volatile[int].at(a + 8 * i).read();
+}
+
+@unsafe("the caller holds the memory at a")
+pub func setI64(a: int, i: int, v: int): void {
+    Volatile[int].at(a + 8 * i).write(v);
+}
+
+@unsafe("bits: every pattern is a float32")
+pub func bitsToF32(v: int): float32 {
+    return reinterpret[uint32, float32](v as uint32);
+}
+
+@unsafe("bits: every pattern is a uint32")
+pub func f32ToBits(v: float32): int {
+    return reinterpret[float32, uint32](v) as int;
+}
+
+@unsafe("bits: both types have 64 bits")
+pub func bitsToF64(v: int): float {
+    return reinterpret[int, float](v);
+}
+
+# The scratch block of textAt: one string of a model file at a time, on the main thread only.
+var g_text: int = 0;
+var g_textSize: int = 0;
+
+## The `n` bytes at `p` as a string. It ends at the first zero byte. Bytes that are not UTF-8 throw a TypeError.
+pub func textAt(p: int, n: int): string {
+    if (n + 1 > g_textSize) {
+        if (g_text != 0) {
+            cFree(g_text);
+        }
+        g_textSize = 2 * n + 256;
+        g_text = cCalloc(1, g_textSize);
+        if (g_text == 0) {
+            throw MemoryError(i"cannot allocate {$ n $} bytes");
+        }
+    }
+    setU8(g_text, n, 0);
+    return cStrncpy(g_text, p, n);
+}
+
+## Writes bytes to a file descriptor.
+pub func writeFd(fd: int, data: list[int]): void {
+    let n = data.len();
+    if (n == 0) {
+        return;
+    }
+    let p = cCalloc(1, n);
+    for (i in 0..n) {
+        setU8(p, i, data[i]);
+    }
+    var done = 0;
+    while (done < n) {
+        let k = cWrite(fd as int32, p + done, n - done);
+        if (k <= 0) {
+            break;
+        }
+        done = done + k;
+    }
+    cFree(p);
+}
+
+## Writes `n` bytes of memory to a file descriptor. False when that fails.
+pub func writeMemory(fd: int, p: int, n: int): bool {
+    var done = 0;
+    while (done < n) {
+        let k = cWrite(fd as int32, p + done, n - done);
+        if (k <= 0) {
+            return false;
+        }
+        done = done + k;
+    }
+    return true;
+}
+
+## One line of standard input without its line end, None at the end of the input.
+pub func readLine(): Option[string] {
+    let p = cCalloc(1, 65536);
+    var n = 0;
+    var ended = false;
+    while (n < 65535) {
+        if (cRead(0 as int32, p + n, 1) <= 0) {
+            ended = true;
+            break;
+        }
+        if (u8At(p, n) == 10) {
+            break;
+        }
+        n = n + 1;
+    }
+    if (ended and n == 0) {
+        cFree(p);
+        return None;
+    }
+    let s = textAt(p, n);
+    cFree(p);
+    return Some(s);
+}
+
+## A file mapped read-only.
+pub class MappedFile {
+    pub let address: int;
+    pub let size: int;
+
+    new(address: int, size: int) {
+        this.address = address;
+        this.size = size;
+    }
+}
+
+pub func mapFile(path: string): MappedFile {
+    let fd = cOpen(path, 0 as int32);
+    if ((fd as int) < 0) {
+        throw IoError(i"cannot open {$ path $}");
+    }
+    let n = cLseek(fd, 0, 2 as int32);
+    if (n <= 0) {
+        cClose(fd);
+        throw IoError(i"{$ path $} is empty or is not a file");
+    }
+    # PROT_READ = 1, MAP_PRIVATE = 2
+    let p = cMmap(0, n, 1 as int32, 2 as int32, fd, 0);
+    cClose(fd);
+    if (p == -1) {
+        throw IoError(i"cannot map {$ path $}");
+    }
+    return MappedFile(p, n);
+}
+
+## Adds `v` to the word at `p` as one step for all threads, and returns the value before.
+@unsafe("asm: p is an aligned 64-bit word")
+pub func atomicAdd(p: int, v: int): int {
+    var r: int = 0;
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm {
+            "mov rax, rsi"
+            "lock xadd qword ptr [rdi], rax"
+            out: r = "rax"
+            in: "rdi" = p, "rsi" = v
+            clobbers: ["memory", "cc"]
+        }
+    } else {
+        asm {
+            "2: ldaxr x0, [x1]"
+            "add x3, x0, x2"
+            "stlxr w4, x3, [x1]"
+            "cbnz w4, 2b"
+            out: r = "x0"
+            in: "x1" = p, "x2" = v
+            clobbers: ["x3", "x4", "memory"]
+        }
+    }
+    return r;
+}
+
+## Tells the processor that this is a wait loop.
+@unsafe("asm: a hint")
+pub func spinHint(): void {
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        asm { "pause" clobbers: ["memory"] }
+    } else {
+        asm { "yield" clobbers: ["memory"] }
+    }
+}

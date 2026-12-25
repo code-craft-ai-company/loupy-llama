@@ -1,0 +1,208 @@
+@mode(host.native)
+
+# kernel_test - compares the AVX2 kernels with the portable ones on random rows. Prints a line for each kernel, and ends
+# with status 1 when one differs. tests/run.sh builds and runs it.
+
+from core.math import (abs, exp, sqrt);
+from mem import (alloc, f32At, setF32, u8At, setU8, copyBytes, zeroBytes);
+from cpu import (AVX2);
+from kquants import (quantizeQ8K, dotQ4K, dotQ6K, quantizeQ8KPortable, dotQ4KPortable, dotQ6KPortable);
+from kernels import (Q4_0, Q8_0, Q4_K, Q6_K, Q8_K, rowBytes, expandRow, siluTimes, softmax, dotF32, dotF16, dotQ8, dotQ4, quantizeQ8, addScaledF16,
+    dotF32Portable, dotF16Portable, dotQ8Portable, dotQ4Portable, quantizeQ8Portable, addScaledF16Portable);
+
+class Random {
+    var state: int = 1;
+
+    pub modifier func next(limit: int): int {
+        this.state = (this.state * 1103515245 + 12345) % 2147483648;
+        return (this.state >> 8) % limit;
+    }
+
+    pub modifier func value(): float32 {
+        return ((this.next(2000001) - 1000000) as float / 250000.0) as float32;
+    }
+}
+
+@unsafe("p has room for n float16 values")
+func setF16(p: int, i: int, v: float32): void {
+    @unsafe("overlay") var h: buffer[float16, 4294967295] = p;
+    h[i] = v as float16;
+}
+
+func norm(p: int, n: int): float {
+    var s = 0.0;
+    for (i in 0..n) {
+        let v = f32At(p, i) as float;
+        s = s + v * v;
+    }
+    return sqrt(s);
+}
+
+# The K quantizations. A block of random bytes is a valid block when its float16 scales are finite.
+safe func testK(edits r: Random, a: int, b: int): int {
+    let most = 4096;
+    let q4 = alloc(rowBytes(Q4_K, most));
+    let q6 = alloc(rowBytes(Q6_K, most));
+    let va = alloc(rowBytes(Q8_K, most));
+    let vb = alloc(rowBytes(Q8_K, most));
+    var wrong = 0;
+    var worst4 = 0.0;
+    var worst6 = 0.0;
+    for (n in [256, 512, 1536, 2048, 4096]) {
+        for (turn in 0..50) {
+            for (i in 0..n) {
+                setF32(a, i, r.value());
+            }
+            if (turn == 0) {
+                zeroBytes(a, 1024);
+            }
+            if (turn == 1) {
+                # the largest value with both signs
+                setF32(a, 9, 5.0f32);
+                setF32(a, 70, -5.0f32);
+            }
+            for (i in 0..rowBytes(Q4_K, n)) {
+                setU8(q4, i, if (i % 144 == 1 or i % 144 == 3) { 0x14 + r.next(8) } else { r.next(256) });
+            }
+            for (i in 0..rowBytes(Q6_K, n)) {
+                setU8(q6, i, if (i % 210 == 209) { 0x14 + r.next(8) } else { r.next(256) });
+            }
+            quantizeQ8KPortable(va, a, n);
+            quantizeQ8K(vb, a, n);
+            for (i in 0..rowBytes(Q8_K, n)) {
+                if (u8At(va, i) != u8At(vb, i)) {
+                    wrong = wrong + 1;
+                }
+            }
+            expandRow(Q4_K, b, q4, n);
+            let d4 = abs(dotQ4K(q4, va, n) as float - dotQ4KPortable(q4, va, n) as float) / (norm(a, n) * norm(b, n) + 1.0);
+            worst4 = if (d4 > worst4) { d4 } else { worst4 };
+            expandRow(Q6_K, b, q6, n);
+            let d6 = abs(dotQ6K(q6, va, n) as float - dotQ6KPortable(q6, va, n) as float) / (norm(a, n) * norm(b, n) + 1.0);
+            worst6 = if (d6 > worst6) { d6 } else { worst6 };
+            # The dot product of the blocks is the one of their values, up to the rounding of the vector.
+            let exact = dotF32(a, b, n) as float;
+            let e = abs(dotQ6K(q6, va, n) as float - exact) / (norm(a, n) * norm(b, n) + 1.0);
+            if (e > 0.01) {
+                println(i"dotQ6K is {$ e $} away from the float product");
+                wrong = wrong + 1;
+            }
+        }
+    }
+    let ok = wrong == 0 and worst4 < 0.000001 and worst6 < 0.000001;
+    println(i"K kernels: {$ wrong $} bytes differ, largest difference {$ worst4 $} (Q4_K) {$ worst6 $} (Q6_K) {$ if (ok) { "ok" } else { "WRONG" } $}");
+    return if (ok) { 0 } else { 1 };
+}
+
+# siluTimes and softmax against exp of core.math.
+safe func testExp(edits r: Random, a: int, b: int): int {
+    var silu = 0.0;
+    var soft = 0.0;
+    for (n in [8, 15, 172, 1536, 4096]) {
+        for (scale in [1.0, 10.0, 60.0]) {
+            var x: list[float] = [];
+            for (i in 0..n) {
+                x.push((r.value() as float) * scale);
+                setF32(a, i, x[i] as float32);
+                setF32(b, i, 1.0f32);
+            }
+            siluTimes(a, b, n);
+            var top = f32At(a, 0) as float;
+            for (i in 0..n) {
+                let v = (x[i] as float32) as float;
+                let want = v / (1.0 + exp(0.0 - v));
+                let d = abs((f32At(a, i) as float) - want) / (abs(want) + 0.000001);
+                silu = if (d > silu) { d } else { silu };
+                setF32(a, i, v as float32);
+                top = if (i == 0 or v > top) { v } else { top };
+            }
+            softmax(a, n);
+            var sum = 0.0;
+            for (i in 0..n) {
+                sum = sum + exp((x[i] as float32) as float - top);
+            }
+            for (i in 0..n) {
+                let want = exp((x[i] as float32) as float - top) / sum;
+                let d = abs((f32At(a, i) as float) - want) / (want + 0.000001);
+                soft = if (d > soft) { d } else { soft };
+            }
+        }
+    }
+    let ok = silu < 0.00001 and soft < 0.00001;
+    println(i"exp: largest relative difference {$ silu $} (silu) {$ soft $} (softmax) {$ if (ok) { "ok" } else { "WRONG" } $}");
+    return if (ok) { 0 } else { 1 };
+}
+
+safe func main(): int {
+    println(i"AVX2 {$ AVX2 $}");
+    let most = 4096;
+    let a = alloc(4 * most);
+    let b = alloc(4 * most);
+    let h = alloc(2 * most);
+    let qa = alloc(rowBytes(Q8_0, most));
+    let qb = alloc(rowBytes(Q8_0, most));
+    let q4 = alloc(rowBytes(Q4_0, most));
+    var r = Random();
+    var bad = 0;
+    var worst: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0];
+    var bytes = 0;
+    var wrong = 0;
+    for (n in [32, 64, 96, 288, 576, 1536, 2048, 4096]) {
+        for (turn in 0..50) {
+            for (i in 0..n) {
+                setF32(a, i, r.value());
+                setF32(b, i, r.value());
+                setF16(h, i, r.value());
+            }
+            for (i in 0..rowBytes(Q4_0, n)) {
+                # The scale of a block is 0x2c.. to 0x2f.. (about 0.3 at most), the rest is any byte.
+                setU8(q4, i, if (i % 18 == 1) { 0x2c + r.next(4) } else { r.next(256) });
+            }
+            quantizeQ8Portable(qa, a, n);
+            quantizeQ8(qb, a, n);
+            for (i in 0..rowBytes(Q8_0, n)) {
+                bytes = bytes + 1;
+                if (u8At(qa, i) != u8At(qb, i)) {
+                    wrong = wrong + 1;
+                }
+            }
+            quantizeQ8Portable(qb, b, n);
+            let size = norm(a, n) * norm(b, n);
+            let pairs: list[float] = [
+                abs(dotF32(a, b, n) as float - dotF32Portable(a, b, n) as float) / size,
+                abs(dotF16(h, b, n) as float - dotF16Portable(h, b, n) as float) / size,
+                abs(dotQ8(qa, qb, n) as float - dotQ8Portable(qa, qb, n) as float) / size,
+                abs(dotQ4(q4, qb, n) as float - dotQ4Portable(q4, qb, n) as float) / size,
+            ];
+            for (k in 0..4) {
+                if (pairs[k] > worst[k]) {
+                    worst[k] = pairs[k];
+                }
+            }
+            copyBytes(b, a, 4 * n);
+            addScaledF16(a, h, 0.37f32, n);
+            addScaledF16Portable(b, h, 0.37f32, n);
+            for (i in 0..n) {
+                let d = abs(f32At(a, i) as float - f32At(b, i) as float);
+                if (d > worst[4]) {
+                    worst[4] = d;
+                }
+            }
+        }
+    }
+    bad = bad + testK(edits: r, a, b);
+    bad = bad + testExp(edits: r, a, b);
+    println(i"quantizeQ8: {$ wrong $} of {$ bytes $} bytes differ");
+    if (wrong > bytes // 10000) {
+        bad = bad + 1;
+    }
+    let names = ["dotF32", "dotF16", "dotQ8", "dotQ4", "addScaledF16"];
+    for (k in 0..5) {
+        let ok = worst[k] < 0.000001;
+        println(i"{$ names[k] $}: largest difference {$ worst[k] $} {$ if (ok) { "ok" } else { "WRONG" } $}");
+        if (not ok) {
+            bad = bad + 1;
+        }
+    }
+    return if (bad > 0) { 1 } else { 0 };
+}

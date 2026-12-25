@@ -1,0 +1,135 @@
+@mode(host.native)
+
+# jobs - what one thread does for one part of a tensor operation. `a` is the address of the job's arguments.
+
+from mem import (i64At, f32At, setF32, zeroBytes);
+from kernels import (dotRow, dotF16, quantize, addScaledF16, addTo, rmsNorm, siluTimes, softmax);
+from core.math import (sqrt);
+
+pub const QUANTIZE: int = 1;
+pub const MATMUL: int = 2;
+pub const NORM: int = 3;
+pub const ROPE: int = 4;
+pub const STORE_KV: int = 5;
+pub const ATTENTION: int = 6;
+pub const SILU: int = 7;
+pub const ADD: int = 8;
+
+## Rows of a weight matrix in one part of a MATMUL.
+pub const MATMUL_ROWS: int = 16;
+
+pub func runPart(job: int, part: int, a: int): void {
+    if (job == MATMUL) {
+        matmul(part, a);
+    } else if (job == ATTENTION) {
+        attention(part, a);
+    } else if (job == QUANTIZE) {
+        # dst, dst row bytes, src, n, kind
+        quantize(i64At(a, 4), i64At(a, 0) + part * i64At(a, 1), i64At(a, 2) + part * 4 * i64At(a, 3), i64At(a, 3));
+    } else if (job == NORM) {
+        # dst, x, weight, n, address of eps
+        let n = i64At(a, 3);
+        let eps = f32At(i64At(a, 4), 0);
+        rmsNorm(i64At(a, 0) + part * 4 * n, i64At(a, 1) + part * 4 * n, i64At(a, 2), n, eps);
+    } else if (job == ROPE) {
+        rope(part, a);
+    } else if (job == STORE_KV) {
+        storeKv(part, a);
+    } else if (job == SILU) {
+        # y, x, n
+        let n = i64At(a, 2);
+        siluTimes(i64At(a, 0) + part * 4 * n, i64At(a, 1) + part * 4 * n, n);
+    } else if (job == ADD) {
+        # y, x, n
+        let n = i64At(a, 2);
+        addTo(i64At(a, 0) + part * 4 * n, i64At(a, 1) + part * 4 * n, n);
+    }
+}
+
+# dst, weights, kind, weight row bytes, cols, rows, x, x row bytes, tokens
+#
+# dst[t][r] = weights[r] . x[t]. A part is a few rows of the weights for all tokens, so that the rows stay in the cache.
+func matmul(part: int, a: int): void {
+    let dst = i64At(a, 0);
+    let weights = i64At(a, 1);
+    let kind = i64At(a, 2);
+    let stride = i64At(a, 3);
+    let cols = i64At(a, 4);
+    let rows = i64At(a, 5);
+    let x = i64At(a, 6);
+    let xStride = i64At(a, 7);
+    let tokens = i64At(a, 8);
+    let first = part * MATMUL_ROWS;
+    let end = if (first + MATMUL_ROWS < rows) { first + MATMUL_ROWS } else { rows };
+    for (t in 0..tokens) {
+        let xt = x + t * xStride;
+        let dt = dst + 4 * t * rows;
+        for (r in first..end) {
+            setF32(dt, r, dotRow(kind, weights + r * stride, xt, cols));
+        }
+    }
+}
+
+# x, heads, head size, table: turns the pairs (2i, 2i+1) of each head of token `part` by the angles in the table.
+@unsafe("the arguments name the values of one token and the angles of its position")
+func rope(part: int, a: int): void {
+    let heads = i64At(a, 1);
+    let size = i64At(a, 2);
+    let table = i64At(a, 3) + part * 4 * size;
+    @unsafe("overlay") let w: buffer[float32, 4294967295] = table;
+    for (h in 0..heads) {
+        @unsafe("overlay") var v: buffer[float32, 4294967295] = i64At(a, 0) + 4 * size * (part * heads + h);
+        for (i in 0..(size // 2)) {
+            let c = w[2 * i];
+            let s = w[2 * i + 1];
+            let p = v[2 * i];
+            let q = v[2 * i + 1];
+            v[2 * i] = p * c - q * s;
+            v[2 * i + 1] = p * s + q * c;
+        }
+    }
+}
+
+# dst, src, kv heads, head size, first cell, context: keeps the keys or values of token `part` as float16.
+# A cache is laid out [head][cell][head size], so that the attention of a head reads memory in order.
+@unsafe("the arguments name a cache and the values of the batch")
+func storeKv(part: int, a: int): void {
+    let heads = i64At(a, 2);
+    let size = i64At(a, 3);
+    let cell = i64At(a, 4) + part;
+    let context = i64At(a, 5);
+    for (h in 0..heads) {
+        @unsafe("overlay") let s: buffer[float32, 4294967295] = i64At(a, 1) + 4 * size * (part * heads + h);
+        @unsafe("overlay") var d: buffer[float16, 4294967295] = i64At(a, 0) + 2 * size * (h * context + cell);
+        for (i in 0..size) {
+            d[i] = s[i] as float16;
+        }
+    }
+}
+
+# dst, q, k cache, v cache, heads, kv heads, head size, first cell, context, scores
+#
+# A part is one head of one token. The token sees the cells up to its own.
+func attention(part: int, a: int): void {
+    let heads = i64At(a, 4);
+    let size = i64At(a, 6);
+    let context = i64At(a, 8);
+    let token = part // heads;
+    let head = part % heads;
+    let group = head // (heads // i64At(a, 5));
+    let cells = i64At(a, 7) + token + 1;
+    let out = i64At(a, 0) + 4 * size * part;
+    let q = i64At(a, 1) + 4 * size * part;
+    let k = i64At(a, 2) + 2 * size * group * context;
+    let v = i64At(a, 3) + 2 * size * group * context;
+    let scores = i64At(a, 9) + 4 * context * part;
+    let scale = (1.0 / sqrt(size as float)) as float32;
+    for (c in 0..cells) {
+        setF32(scores, c, dotF16(k + 2 * size * c, q, size) * scale);
+    }
+    softmax(scores, cells);
+    zeroBytes(out, 4 * size);
+    for (c in 0..cells) {
+        addScaledF16(out, v + 2 * size * c, f32At(scores, c), size);
+    }
+}

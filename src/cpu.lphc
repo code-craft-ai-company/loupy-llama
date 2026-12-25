@@ -1,0 +1,47 @@
+@mode(host.native)
+
+# cpu - which instructions the processor has.
+
+@unsafe("asm: cpuid and xgetbv read processor registers")
+func detectAvx2(): bool {
+    if const (target.arch == "x86_64" or target.arch == "x86-64" or target.arch == "amd64") {
+        var c1: int = 0;
+        asm {
+            "mov eax, 1"
+            "xor ecx, ecx"
+            "cpuid"
+            out: c1 = "rcx"
+            clobbers: ["rax", "rbx", "rdx"]
+        }
+        # FMA (12), OSXSAVE (27), AVX (28), F16C (29)
+        let need1 = (1 << 12) | (1 << 27) | (1 << 28) | (1 << 29);
+        if ((c1 & need1) != need1) {
+            return false;
+        }
+        var b7: int = 0;
+        asm {
+            "mov eax, 7"
+            "xor ecx, ecx"
+            "cpuid"
+            out: b7 = "rbx"
+            clobbers: ["rax", "rcx", "rdx"]
+        }
+        var xcr: int = 0;
+        asm {
+            "xor ecx, ecx"
+            "xgetbv"
+            out: xcr = "rax"
+            clobbers: ["rcx", "rdx"]
+        }
+        # AVX2 (5), and an operating system that saves the ymm registers
+        return (b7 & 32) != 0 and (xcr & 6) == 6;
+    }
+    return false;
+}
+
+func portableAsked(): bool {
+    return (runtime.env("LOUPY_LLAMA_PORTABLE") ?? "") == "1";
+}
+
+## Whether the AVX2 kernels are used.
+pub let AVX2: bool = detectAvx2() and not portableAsked();

@@ -1,0 +1,5 @@
+name = "loupy-llama"
+version = "0.1.0"
+
+[build]
+entry = "src/main.lphc"

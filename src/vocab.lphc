@@ -1,0 +1,548 @@
+@mode(host.native)
+
+# vocab - text to tokens and back (src/llama-vocab.cpp): the SentencePiece ("llama") and byte pair ("gpt2") tokenizers.
+
+from gguf import (Gguf, GgufError);
+from unicode import (Classes, loadClasses, splitGpt2, splitLlama3, splitDigits, utf8Of);
+
+# Token types of a GGUF file.
+const NORMAL: int = 1;
+const UNKNOWN: int = 2;
+const CONTROL: int = 3;
+const USER_DEFINED: int = 4;
+const BYTE: int = 6;
+
+# How the text is cut into words before byte pair encoding.
+const PRE_GPT2: int = 0;
+const PRE_LLAMA3: int = 1;
+const PRE_QWEN2: int = 2;
+const PRE_DIGIT_GPT2: int = 3;
+
+# U+2581, the space of SentencePiece.
+const META_SPACE: string = "▁";
+
+let END_TOKENS: list[string] = [
+    "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>",
+    "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>",
+    "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>",
+];
+
+# A piece of the prompt: text to encode, or a special token that stood in the text.
+struct Fragment {
+    pub var text: string;
+    pub var token: int;
+}
+
+# A pair of neighbours that may be merged; `size` tells whether they have changed since.
+struct Pair {
+    pub var left: int;
+    pub var right: int;
+    pub var score: float;
+    pub var size: int;
+}
+
+# Whether `a` is merged before `b`: the higher score, then the one further left.
+func before(a: Pair, b: Pair): bool {
+    return a.score > b.score or (a.score == b.score and a.left < b.left);
+}
+
+class PairHeap {
+    var items: list[Pair] = [];
+
+    pub func size(): int {
+        return this.items.len();
+    }
+
+    pub modifier func push(p: Pair): void {
+        this.items.push(p);
+        var i = this.items.len() - 1;
+        while (i > 0) {
+            let up = (i - 1) // 2;
+            if (not before(p, this.items[up])) {
+                break;
+            }
+            this.items[i] = this.items[up];
+            i = up;
+        }
+        this.items[i] = p;
+    }
+
+    pub modifier func pop(): Pair {
+        let top = this.items[0];
+        let n = this.items.len() - 1;
+        let last = this.items[n];
+        this.items.pop();
+        if (n > 0) {
+            var i = 0;
+            while (true) {
+                var c = 2 * i + 1;
+                if (c >= n) {
+                    break;
+                }
+                if (c + 1 < n and before(this.items[c + 1], this.items[c])) {
+                    c = c + 1;
+                }
+                if (not before(this.items[c], last)) {
+                    break;
+                }
+                this.items[i] = this.items[c];
+                i = c;
+            }
+            this.items[i] = last;
+        }
+        return top;
+    }
+}
+
+pub class Vocab {
+    pub var texts: list[string] = [];
+    pub var kinds: list[int] = [];
+    var scores: list[float] = [];
+    var ids: dict[string, int] = {};
+    var ranks: dict[string, int] = {};
+    var specials: list[int] = [];
+    var ends: dict[int, bool] = {};
+    let classes: Classes;
+    pub var isBpe: bool = false;
+    var pre: int = PRE_GPT2;
+    # Whether a word that is a token is taken as it is, without the merges.
+    var wholeWords: bool = false;
+    pub var bos: int = -1;
+    pub var eos: int = -1;
+    var unknown: int = -1;
+    pub var addBos: bool = false;
+    var addEos: bool = false;
+    var addSpace: bool = false;
+    # The text of each byte in a byte pair vocabulary, and back.
+    var byteText: list[string] = [];
+    var textByte: dict[int, int] = {};
+    var byteToken: list[int] = [];
+
+    new(classes: Classes) {
+        this.classes = classes;
+    }
+
+    pub func size(): int {
+        return this.texts.len();
+    }
+
+    pub func find(text: string): int {
+        return this.ids.get(text) ?? -1;
+    }
+
+    pub func isEnd(token: int): bool {
+        return this.ends.containsKey(token);
+    }
+
+    modifier func load(g: Gguf): void {
+        let model = g.string("tokenizer.ggml.model", "");
+        if (model == "llama") {
+            this.bos = 1;
+            this.eos = 2;
+            this.unknown = 0;
+            this.addBos = true;
+            this.addSpace = true;
+        } else if (model == "gpt2") {
+            this.isBpe = true;
+            this.choosePre(g.string("tokenizer.ggml.pre", ""));
+        } else {
+            throw GgufError(i"the tokenizer '{$ model $}' is not supported; this program has 'llama' and 'gpt2'");
+        }
+        this.texts = g.strings("tokenizer.ggml.tokens");
+        this.kinds = g.ints("tokenizer.ggml.token_type");
+        this.scores = g.floats("tokenizer.ggml.scores");
+        let n = this.texts.len();
+        if (n == 0) {
+            throw GgufError("the model has no tokens");
+        }
+        while (this.kinds.len() < n) {
+            this.kinds.push(NORMAL);
+        }
+        while (this.scores.len() < n) {
+            this.scores.push(0.0);
+        }
+        for (i in 0..n) {
+            this.ids[this.texts[i]] = i;
+        }
+        this.bos = g.int("tokenizer.ggml.bos_token_id", this.bos);
+        this.eos = g.int("tokenizer.ggml.eos_token_id", this.eos);
+        this.unknown = g.int("tokenizer.ggml.unknown_token_id", this.unknown);
+        this.addBos = g.bool("tokenizer.ggml.add_bos_token", this.addBos);
+        this.addEos = g.bool("tokenizer.ggml.add_eos_token", this.addEos);
+        this.addSpace = g.bool("tokenizer.ggml.add_space_prefix", this.addSpace);
+        for (id in [this.bos, this.eos, this.unknown]) {
+            if (id < -1 or id >= n) {
+                throw GgufError(i"the special token {$ id $} is not in the vocabulary");
+            }
+        }
+        for (t in END_TOKENS) {
+            let id = this.find(t);
+            if (id >= 0) {
+                this.ends[id] = true;
+                this.kinds[id] = CONTROL;
+            }
+        }
+        if (this.eos >= 0) {
+            this.ends[this.eos] = true;
+        }
+        let eot = g.int("tokenizer.ggml.eot_token_id", -1);
+        if (eot >= 0) {
+            this.ends[eot] = true;
+        }
+        for (i in 0..n) {
+            let k = this.kinds[i];
+            if ((k == CONTROL or k == USER_DEFINED or k == UNKNOWN) and not this.texts[i].isEmpty()) {
+                this.specials.push(i);
+            }
+        }
+        # The longest first, so that a token inside another does not split it.
+        let texts = this.texts;
+        this.specials.sort(func(a: int, b: int): int {
+            let d = texts[b].byteLength() - texts[a].byteLength();
+            return if (d != 0) { d } else { a - b };
+        });
+        this.loadBytes(g);
+    }
+
+    modifier func choosePre(name: string): void {
+        let llama3 = ["llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "midm-2.0", "lfm2", "dbrx", "smaug-bpe",
+            "chatglm-bpe", "glm4", "glm5"];
+        let gpt2 = ["gpt-2", "phi-2", "gigachat", "mpt", "olmo", "jais", "exaone4", "a.x-4.0", "mellum", "modern-bert",
+            "trillion", "granite-docling"];
+        let digit = ["smollm", "starcoder", "refact", "command-r", "codeshell", "exaone", "minerva-7b", "mellum2"];
+        let qwen2 = ["qwen2", "deepseek-r1-qwen", "kormo", "f2llmv2", "megrez", "stablelm2", "hunyuan", "solar-open",
+            "grok-2"];
+        if (llama3.contains(name)) {
+            this.pre = PRE_LLAMA3;
+            this.addBos = ["llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "midm-2.0", "lfm2"].contains(name);
+            this.wholeWords = this.addBos or name == "glm4" or name == "glm5";
+        } else if (gpt2.contains(name)) {
+            this.pre = PRE_GPT2;
+        } else if (digit.contains(name)) {
+            this.pre = PRE_DIGIT_GPT2;
+        } else if (qwen2.contains(name)) {
+            this.pre = PRE_QWEN2;
+        } else {
+            throw GgufError(i"the pre-tokenizer '{$ name $}' is not supported");
+        }
+    }
+
+    modifier func loadBytes(g: Gguf): void {
+        if (this.isBpe) {
+            # A byte that prints stands for itself, the others for U+0100 and up.
+            var next = 256;
+            for (b in 0..256) {
+                let plain = (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174 and b <= 255);
+                let c = if (plain) { b } else { next };
+                if (not plain) {
+                    next = next + 1;
+                }
+                this.byteText.push(char.of(c)!.toString());
+                this.textByte[c] = b;
+            }
+            let merges = g.strings("tokenizer.ggml.merges");
+            for (i in 0..merges.len()) {
+                this.ranks[merges[i]] = i;
+            }
+            for (b in 0..256) {
+                this.byteToken.push(this.find(this.byteText[b]));
+            }
+        } else {
+            let hex = "0123456789ABCDEF";
+            for (b in 0..256) {
+                var id = this.find("<0x" + hex.charAt(b >> 4) + hex.charAt(b & 15) + ">");
+                if (id < 0 and b < 128) {
+                    id = this.find(char.of(b)!.toString());
+                }
+                this.byteToken.push(if (id < 0) { this.unknown } else { id });
+            }
+        }
+    }
+
+    ## The tokens of a text. `special` adds the start token that the model wants; `parse` reads the names of control
+    ## tokens in the text as these tokens. Text from outside should be encoded with `parse` off.
+    pub func encode(text: string, special: bool, parse: bool): list[int] {
+        var out: list[int] = [];
+        if (special and this.addBos and this.bos >= 0) {
+            out.push(this.bos);
+        }
+        var space = this.addSpace;
+        for (f in this.fragments(text, parse)) {
+            if (f.token >= 0) {
+                out.push(f.token);
+                space = this.addSpace;
+            } else if (this.isBpe) {
+                this.encodeBpe(edits: out, f.text);
+            } else {
+                let t = f.text.replace(" ", META_SPACE);
+                this.encodeSpm(edits: out, if (space) { META_SPACE + t } else { t });
+                space = false;
+            }
+        }
+        if (special and this.addEos and this.eos >= 0) {
+            out.push(this.eos);
+        }
+        return out;
+    }
+
+    func fragments(text: string, parse: bool): list[Fragment] {
+        var parts: list[Fragment] = [];
+        if (text.isEmpty()) {
+            return parts;
+        }
+        parts.push(Fragment(text = text, token = -1));
+        for (id in this.specials) {
+            if (not parse and this.kinds[id] != USER_DEFINED) {
+                continue;
+            }
+            let name = this.texts[id];
+            if (not text.contains(name)) {
+                continue;
+            }
+            var next: list[Fragment] = [];
+            for (p in parts) {
+                if (p.token >= 0) {
+                    next.push(p);
+                    continue;
+                }
+                let pieces = p.text.split(name);
+                for (i in 0..pieces.len()) {
+                    if (i > 0) {
+                        next.push(Fragment(text = "", token = id));
+                    }
+                    if (not pieces[i].isEmpty()) {
+                        next.push(Fragment(text = pieces[i], token = -1));
+                    }
+                }
+            }
+            parts = next;
+        }
+        return parts;
+    }
+
+    # Starts with one symbol for each character, then merges the neighbours that form the token with the best score.
+    safe func encodeSpm(edits out: list[int], text: string): void {
+        var symbols = text.chars();
+        let n = symbols.len();
+        var prev: list[int] = [];
+        var next: list[int] = [];
+        for (i in 0..n) {
+            prev.push(i - 1);
+            next.push(if (i + 1 < n) { i + 1 } else { -1 });
+        }
+        var heap = PairHeap();
+        for (i in 1..n) {
+            this.offer(edits: heap, symbols, i - 1, i);
+        }
+        while (heap.size() > 0) {
+            let p = heap.pop();
+            let a = symbols[p.left];
+            let b = symbols[p.right];
+            if (a.isEmpty() or b.isEmpty() or a.byteLength() + b.byteLength() != p.size) {
+                continue;
+            }
+            symbols[p.left] = a + b;
+            symbols[p.right] = "";
+            next[p.left] = next[p.right];
+            if (next[p.right] >= 0) {
+                prev[next[p.right]] = p.left;
+            }
+            this.offer(edits: heap, symbols, prev[p.left], p.left);
+            this.offer(edits: heap, symbols, p.left, next[p.left]);
+        }
+        var i = if (n > 0) { 0 } else { -1 };
+        while (i != -1) {
+            let id = this.find(symbols[i]);
+            if (id >= 0) {
+                out.push(id);
+            } else {
+                for (k in 0..symbols[i].byteLength()) {
+                    out.push(this.byteToken[symbols[i].byteAt(k)]);
+                }
+            }
+            i = next[i];
+        }
+    }
+
+    safe func offer(edits heap: PairHeap, symbols: list[string], left: int, right: int): void {
+        if (left < 0 or right < 0) {
+            return;
+        }
+        let text = symbols[left] + symbols[right];
+        let id = this.find(text);
+        if (id >= 0) {
+            safe {
+                heap.push(Pair(left = left, right = right, score = this.scores[id], size = text.byteLength()));
+            }
+        }
+    }
+
+    func encodeBpe(edits out: list[int], text: string): void {
+        var cpts: list[int] = [];
+        for (c in text.scalars()) {
+            cpts.push(c.toInt());
+        }
+        if (this.pre == PRE_DIGIT_GPT2) {
+            var start = 0;
+            for (end in splitDigits(cpts, this.classes)) {
+                let part = cpts.slice(start, end);
+                this.encodeWords(edits: out, part, splitGpt2(part, this.classes));
+                start = end;
+            }
+        } else if (this.pre == PRE_GPT2) {
+            this.encodeWords(edits: out, cpts, splitGpt2(cpts, this.classes));
+        } else {
+            let digits = if (this.pre == PRE_LLAMA3) { 3 } else { 1 };
+            this.encodeWords(edits: out, cpts, splitLlama3(cpts, this.classes, digits));
+        }
+    }
+
+    func encodeWords(edits out: list[int], cpts: list[int], ends: list[int]): void {
+        var start = 0;
+        for (end in ends) {
+            var symbols: list[string] = [];
+            for (i in start..end) {
+                for (b in utf8Of(cpts[i])) {
+                    symbols.push(this.byteText[b]);
+                }
+            }
+            start = end;
+            if (this.wholeWords) {
+                let id = this.find(symbols.join(""));
+                if (id >= 0) {
+                    out.push(id);
+                    continue;
+                }
+            }
+            this.encodeWord(edits: out, symbols);
+        }
+    }
+
+    # Merges the neighbours with the lowest rank, the leftmost of equals, until no pair has a rank.
+    safe func encodeWord(edits out: list[int], symbols: list[string]): void {
+        var s = symbols;
+        let n = s.len();
+        if (n > 1) {
+            var next: list[int] = [];
+            var prev: list[int] = [];
+            for (i in 0..n) {
+                prev.push(i - 1);
+                next.push(if (i + 1 < n) { i + 1 } else { -1 });
+            }
+            var heap = PairHeap();
+            for (i in 1..n) {
+                this.offerRank(edits: heap, s, i - 1, i);
+            }
+            while (heap.size() > 0) {
+                let p = heap.pop();
+                let a = s[p.left];
+                let b = s[p.right];
+                # Both sides must be as they were when the pair was offered.
+                if (a.isEmpty() or b.isEmpty() or next[p.left] != p.right or a.byteLength() * 65536 + b.byteLength() != p.size) {
+                    continue;
+                }
+                s[p.left] = a + b;
+                s[p.right] = "";
+                next[p.left] = next[p.right];
+                if (next[p.right] >= 0) {
+                    prev[next[p.right]] = p.left;
+                }
+                this.offerRank(edits: heap, s, prev[p.left], p.left);
+                this.offerRank(edits: heap, s, p.left, next[p.left]);
+            }
+        }
+        for (t in s) {
+            if (t.isEmpty()) {
+                continue;
+            }
+            let id = this.find(t);
+            if (id >= 0) {
+                out.push(id);
+            } else {
+                for (c in t.scalars()) {
+                    let b = this.byteToken[this.textByte[c.toInt()]];
+                    if (b >= 0) {
+                        out.push(b);
+                    }
+                }
+            }
+        }
+    }
+
+    safe func offerRank(edits heap: PairHeap, s: list[string], left: int, right: int): void {
+        if (left < 0 or right < 0) {
+            return;
+        }
+        match this.ranks.get(s[left] + " " + s[right]) {
+            Some(let rank) => {
+                safe {
+                    heap.push(Pair(left = left, right = right, score = 0.0 - (rank as float),
+                        size = s[left].byteLength() * 65536 + s[right].byteLength()));
+                }
+            },
+            None => {
+            },
+        }
+    }
+
+    ## The bytes of a token. A character can be spread over several tokens. A control token gives its name with `special`
+    ## and nothing without.
+    pub func decode(token: int, special: bool): list[int] {
+        var out: list[int] = [];
+        if (token < 0 or token >= this.texts.len()) {
+            return out;
+        }
+        let text = this.texts[token];
+        let kind = this.kinds[token];
+        if (kind == CONTROL or kind == UNKNOWN) {
+            if (special) {
+                pushText(edits: out, text);
+            }
+        } else if (kind == BYTE) {
+            out.push(hexByte(text));
+        } else if (kind == USER_DEFINED) {
+            pushText(edits: out, text);
+        } else if (this.isBpe) {
+            for (c in text.scalars()) {
+                match this.textByte.get(c.toInt()) {
+                    Some(let b) => {
+                        out.push(b);
+                    },
+                    None => {
+                        pushText(edits: out, c.toString());
+                    },
+                }
+            }
+        } else {
+            pushText(edits: out, text.replace(META_SPACE, " "));
+        }
+        return out;
+    }
+}
+
+func pushText(edits out: list[int], text: string): void {
+    for (i in 0..text.byteLength()) {
+        out.push(text.byteAt(i));
+    }
+}
+
+# The byte of "<0x41>".
+func hexByte(text: string): int {
+    if (text.byteLength() != 6) {
+        return 63;
+    }
+    var v = 0;
+    for (i in 3..5) {
+        let c = text.byteAt(i);
+        v = v * 16 + (if (c >= 97) { c - 87 } else if (c >= 65) { c - 55 } else { c - 48 });
+    }
+    return v & 255;
+}
+
+pub func loadVocab(g: Gguf): Vocab {
+    let v = Vocab(loadClasses());
+    safe {
+        v.load(g);
+    }
+    return v;
+}
